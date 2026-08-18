@@ -82,3 +82,29 @@ Hysteria 2：
 - 自签名证书只适合没有域名的临时或个人使用场景。
 - 请妥善保管 `/root/vmess-info.txt` 和 `/root/hysteria2-info.txt`，其中包含连接凭据。
 - 请确认 VPS 防火墙、安全组和服务商控制台均已放行对应 TCP/UDP 端口。
+## SOCKS5（Dante）
+
+- `install-socks5-ipv6.sh`：在纯 IPv6 VPS 上安装 Dante SOCKS5，并配置用户名密码认证、systemd 开机自启动和可选的客户端 IPv6/CIDR 限制。
+
+执行：
+
+```bash
+chmod +x install-socks5-ipv6.sh
+bash install-socks5-ipv6.sh
+```
+
+脚本会随机生成监听端口、用户名和密码，并将连接信息保存到 `/root/socks5-credentials.txt`（权限为 `600`）。也可以通过环境变量预设端口、用户名或客户端限制：
+
+```bash
+PORT=23456 CLIENT_IPV6=2001:db8::1234/128 bash install-socks5-ipv6.sh
+```
+
+安全加固包括：
+
+- 全程按 IPv6 监听和出站，避免主机以后启用 IPv4 后意外开放 IPv4 SOCKS5。
+- `CLIENT_IPV6` 的地址与前缀会校验，前缀范围必须为 `0-128`；留空时才允许任意 IPv6 客户端。
+- 自动生成的 SOCKS 用户会检查冲突；手动指定已存在账户或系统保留账户时直接拒绝，不修改已有用户的 shell 或密码。
+- 启动服务前先运行 Dante 配置测试；测试失败不会覆盖 `/etc/danted.conf`。
+- 自动随机端口会避开当前已占用的 IPv6 TCP 端口；显式指定已占用端口时会退出。
+
+注意：SOCKS5 用户名密码认证本身不是 TLS 加密。建议尽量设置 `CLIENT_IPV6`，同时在 VPS 服务商安全组和系统防火墙中只放行必要的 IPv6 来源与端口。此脚本不从 GitHub 下载 Dante，因此不涉及 VMess/Hysteria2 脚本使用的 GitHub 加速站。

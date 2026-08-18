@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+# Install and configure an IPv6-only SOCKS5 server using Dante.
+# Supported: Debian/Ubuntu with systemd.
+# Optional environment variables:
+#   PORT=23456
+#   CLIENT_IPV6=2001:db8::1234/128
+#   SOCKS_USER=myuser
+#
+# Notes:
+# - This script does not download anything from GitHub. Dante is installed from
+#   the Debian/Ubuntu package repository, so GitHub proxy/fallback logic is not
+#   applicable here.
+# - SOCKS5 username/password authentication is not a replacement for TLS.
+#   Restrict CLIENT_IPV6 whenever possible and protect the generated credentials.
+
+set -Eeuo pipefail
+
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "请使用 root 运行此脚本。" >&2
+  exit 1
+fi
+
+if [[ ! -f /etc/os-release ]]; then
+  echo "无法识别操作系统，仅支持 Debian/Ubuntu。" >&2
+  exit 1
+fi
+
+. /etc/os-release
+case "${ID:-}" in
+  debian|ubuntu) ;;
+  *)
+    echo "当前系统 ${ID:-unknown} 不在支持范围内，仅支持 Debian/Ubuntu。" >&2
+    exit 1
+    ;;
+esac
+
+if ! command -v systemctl >/dev/null 2>&1; then
+  echo "未找到 systemd，无法配置开机自启动。" >&2
+  exit 1
+fi
+
+export DEBIAN_FRONTEND=noninteractive
+# apt 的重试只针对 Debian/Ubuntu 软件源；本脚本没有 GitHub 下载步骤。
+apt-get -o Acquire::Retries=3 update
+apt-get -o Acquire::Retries=3 install -y dante-server openssl iproute2
+
+for command_name in apt-get awk date id ip openssl shuf ss systemctl useradd chpasswd; do
+  if ! command -v "${command_name}" >/dev/null 2>&1; then
+    echo "安装后仍未找到命令：${command_name}。" >&2
+    exit 1
+  fi
+done
+
+IFACE="$(ip -6 route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)"
+if [[ -z "${IFACE}" ]]; then
+  echo "未找到 IPv6 默认路由，无法确定外网网卡。" >&2
+  exit 1
+fi
+
+SERVER_IPV6="$(ip -6 -o addr show dev "${IFACE}" scope global | awk '!/ temporary / {split($4, a, "/"); print a[1]; exit}')"
+if [[ -z "${SERVER_IPV6}" ]]; then
+  echo "未找到 ${IFACE} 上的全局 IPv6 地址。" >&2
+  exit 1
+fi
+
+port_is_available() {
+  local candidate="$1"
+  ! ss -H -lnt6 | awk -v port=":${candidate}$" '$4 ~ port {found=1} END {exit found ? 0 : 1}'
+}
+
+if [[ -z "${PORT:-}" ]]; then
+  for _ in {1..20}; do
+    PORT="$(shuf -i 20000-50000 -n 1)"
+    if port_is_available "${PORT}"; then
+      break
+    fi
+  done
+else
+  if ! [[ "${PORT}" =~ ^[0-9]+$ ]] || (( PORT < 1024 || PORT > 65535 )); then
+    echo "PORT 必须是 1024-65535 之间的数字。" >&2
+    exit 1
+  fi
+  if ! port_is_available "${PORT}"; then
+    echo "PORT ${PORT} 已被其他 IPv6 TCP 服务占用，请更换端口。" >&2
+    exit 1
+  fi
+fi
+
+if ! [[ "${PORT}" =~ ^[0-9]+$ ]] || (( PORT < 1024 || PORT > 65535 )); then
+  echo "无法选择有效的监听端口。" >&2
+  exit 1
+fi
+if ! port_is_available "${PORT}"; then
+  echo "端口 ${PORT} 不可用，请重新运行并指定其他 PORT。" >&2
+  exit 1
+fi
+
+SOCKS_USER="${SOCKS_USER:-}"
+if [[ -z "${SOCKS_USER}" ]]; then
+  for _ in {1..20}; do
+    SOCKS_USER="socks$(openssl rand -hex 4)"
+    if ! id "${SOCKS_USER}" >/dev/null 2>&1; then
+      break
+    fi
+  done
+fi
+
+if ! [[ "${SOCKS_USER}" =~ ^[a-z_][a-z0-9_-]{2,31}$ ]]; then
+  echo "SOCKS_USER 只能包含小写字母、数字、下划线和连字符，长度 3-32。" >&2
+  exit 1
+fi
+case "${SOCKS_USER}" in
+  root|daemon|bin|sys|sync|games|man|lp|mail|news|uucp|proxy|www-data|backup|list|irc|nobody|_apt)
+    echo "SOCKS_USER 不能使用系统保留账户：${SOCKS_USER}。" >&2
+    exit 1
+    ;;
+esac
+if id "${SOCKS_USER}" >/dev/null 2>&1; then
+  echo "用户 ${SOCKS_USER} 已存在。为避免覆盖现有账户的 shell 或密码，脚本拒绝继续。" >&2
+  exit 1
+fi
+
+SOCKS_PASS="$(openssl rand -hex 18)"
+
+validate_ipv6_cidr() {
+  local value="$1"
+  local address="$value"
+  local prefix=128
+
+  if [[ "${value}" == */* ]]; then
+    address="${value%%/*}"
+    prefix="${value##*/}"
+  fi
+
+  # 先做字符级检查，再由 iproute2 的 IPv6 解析器检查实际地址格式。
+  if [[ -z "${address}" || "${address}" == *.* || ! "${address}" =~ ^[0-9A-Fa-f:]+$ ]]; then
+    return 1
+  fi
+  if ! [[ "${prefix}" =~ ^[0-9]+$ ]] || (( prefix < 0 || prefix > 128 )); then
+    return 1
+  fi
+  ip -6 route get "${address}" >/dev/null 2>&1
+}
+
+# 留空时允许任意 IPv6 客户端，但仍要求 SOCKS 用户名密码。
+# 如果客户端 IPv6 固定，建议运行时传入 CLIENT_IPV6=x:x::x/128，安全性更高。
+CLIENT_IPV6="${CLIENT_IPV6:-}"
+if [[ -z "${CLIENT_IPV6}" && -t 0 ]]; then
+  read -r -p "请输入允许访问的客户端 IPv6/CIDR（留空允许任意 IPv6，仅靠密码保护）: " CLIENT_IPV6 || true
+fi
+if [[ -n "${CLIENT_IPV6}" ]]; then
+  if ! validate_ipv6_cidr "${CLIENT_IPV6}"; then
+    echo "CLIENT_IPV6 格式不正确，应为有效 IPv6 或 IPv6/CIDR，前缀必须为 0-128，例如 2001:db8::1234/128。" >&2
+    exit 1
+  fi
+  if [[ "${CLIENT_IPV6}" == */* ]]; then
+    CLIENT_RULE="${CLIENT_IPV6}"
+  else
+    CLIENT_RULE="${CLIENT_IPV6}/128"
+  fi
+else
+  CLIENT_RULE="::/0"
+fi
+
+# Dante 使用系统用户密码做 username 认证。只创建新用户，绝不修改已有账户。
+useradd --system --no-create-home --shell /usr/sbin/nologin "${SOCKS_USER}"
+printf '%s:%s\n' "${SOCKS_USER}" "${SOCKS_PASS}" | chpasswd
+
+# Dante 需要一个低权限运行账户。Debian/Ubuntu 通常会在安装时创建 proxy。
+if ! id proxy >/dev/null 2>&1; then
+  useradd --system --no-create-home --shell /usr/sbin/nologin proxy
+fi
+if ! getent passwd nobody >/dev/null 2>&1; then
+  echo "系统中未找到 nobody 账户，无法生成安全的 Dante 配置。" >&2
+  exit 1
+fi
+
+CONFIG=/etc/danted.conf
+TMP_CONFIG="$(mktemp /tmp/danted.conf.XXXXXX)"
+trap 'rm -f "${TMP_CONFIG}"' EXIT
+
+cat > "${TMP_CONFIG}" <<EOF
+# Generated by install-socks5-ipv6.sh
+logoutput: syslog
+
+# Force Dante to use IPv6 even if the host later gains an IPv4 address.
+internal.protocol: ipv6
+internal: ${IFACE} port = ${PORT}
+external.protocol: ipv6
+external: ${IFACE}
+
+user.privileged: root
+user.unprivileged: nobody
+
+clientmethod: none
+socksmethod: username
+
+client pass {
+    from: ${CLIENT_RULE} to: ::/0
+    log: connect error
+}
+
+socks pass {
+    from: ${CLIENT_RULE} to: ::/0
+    command: connect
+    socksmethod: username
+    log: connect error
+}
+EOF
+
+chmod 600 "${TMP_CONFIG}"
+if ! command -v danted >/dev/null 2>&1; then
+  echo "未找到 danted 命令。" >&2
+  exit 1
+fi
+if ! danted -t -f "${TMP_CONFIG}"; then
+  echo "Dante 配置测试失败，未覆盖 ${CONFIG}。" >&2
+  exit 1
+fi
+
+if [[ -f "${CONFIG}" ]]; then
+  cp -a "${CONFIG}" "${CONFIG}.bak.$(date +%Y%m%d%H%M%S)"
+fi
+install -o root -g root -m 600 "${TMP_CONFIG}" "${CONFIG}"
+
+# Open the port only when UFW is already active. If no client IP was supplied,
+# allow IPv6 clients but rely on the generated strong password.
+if command -v ufw >/dev/null 2>&1 && ufw status | grep -q '^Status: active'; then
+  if [[ -n "${CLIENT_IPV6}" ]]; then
+    ufw allow from "${CLIENT_IPV6}" to any port "${PORT}" proto tcp comment 'Dante SOCKS5 IPv6'
+  else
+    ufw allow "${PORT}/tcp" comment 'Dante SOCKS5 IPv6'
+  fi
+fi
+
+systemctl daemon-reload
+systemctl enable --now danted
+sleep 1
+
+if ! systemctl is-active --quiet danted; then
+  echo "danted 启动失败，最近日志：" >&2
+  journalctl -u danted -n 50 --no-pager >&2 || true
+  exit 1
+fi
+
+CRED_FILE=/root/socks5-credentials.txt
+umask 077
+cat > "${CRED_FILE}" <<EOF
+SOCKS5_HOST=[${SERVER_IPV6}]
+SOCKS5_PORT=${PORT}
+SOCKS5_USERNAME=${SOCKS_USER}
+SOCKS5_PASSWORD=${SOCKS_PASS}
+CLIENT_IPV6=${CLIENT_IPV6:-ANY_IPV6}
+
+# curl example:
+# curl --proxy socks5h://${SOCKS_USER}:${SOCKS_PASS}@[${SERVER_IPV6}]:${PORT} https://ifconfig.co/ip
+EOF
+chmod 600 "${CRED_FILE}"
+
+if ! ss -H -lnt6 | awk -v port=":${PORT}$" '$4 ~ port {found=1} END {exit found ? 0 : 1}'; then
+  echo "警告：未在 IPv6 TCP 监听列表中确认端口 ${PORT}，请检查 systemctl status danted。" >&2
+fi
+
+echo
+echo "SOCKS5 已启动，并已设置开机自启动。"
+echo "服务器： [${SERVER_IPV6}]"
+echo "端口：   ${PORT}"
+echo "用户名： ${SOCKS_USER}"
+echo "密码：   ${SOCKS_PASS}"
+echo "客户端限制： ${CLIENT_IPV6:-任意 IPv6（建议配置 CLIENT_IPV6）}"
+echo
+echo "凭据已保存到：${CRED_FILE}"
+echo
+echo "测试命令："
+echo "curl --proxy socks5h://${SOCKS_USER}:${SOCKS_PASS}@[${SERVER_IPV6}]:${PORT} https://ifconfig.co/ip"
