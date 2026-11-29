@@ -14,13 +14,13 @@ sudo bash install-kiro-rs.sh
 
 ## 核心特性
 
-- **Debian / Ubuntu 深度适配**：自动检测系统并通过 `apt-get` 补齐缺失基础组件（`curl`、`ca-certificates`、`unzip`、`openssl`、`iproute2`、`xz-utils` 等）；检测到 UFW 启用时可一键放行随机端口。
-- **方式 A 预编译安装**：自动识别 `amd64 (x86_64)` / `arm64 (aarch64)` 从 GitHub Releases 拉取预编译包（优先 `musl` 构建并自动检测 glibc 兼容性）；若 Releases 未附带二进制，支持自定义 URL、本地文件或从官方镜像 `ghcr.io/hank9999/kiro-rs:latest` 提取原生二进制。
-- **安全默认值**：
+- **Debian / Ubuntu 深度适配**：自动检测系统并通过 `apt-get` 补齐缺失基础组件（`curl`、`ca-certificates`、`jq`、`unzip`、`openssl`、`iproute2`、`xz-utils` 及按需补装 `musl`）；检测到 UFW 启用时可一键放行随机端口。
+- **方式 A 预编译安装（免装 Docker）**：自动识别 `amd64 (x86_64)` / `arm64 (aarch64)` 优先查询 GitHub Releases；若 Releases 未直接挂载二进制资产，**无需安装 Docker 即可直接通过 HTTPS 从官方 `ghcr.io/hank9999/kiro-rs:latest` 镜像层提取原生二进制**，并自带动态链接器/glibc 兼容性自检与多重兜底菜单。
+- **安全默认值与虚拟化兼容**：
   - 安装目录默认 `/opt/kiro-rs`（交互式可自定义）
   - 自动在 `40000-60000` 内随机挑选空闲高位端口（可自定义）
   - 自动随机生成高强度 `apiKey` 和 `adminApiKey`（配置文件权限 `600`）
-  - 创建低权限系统用户 `kiro-rs` 并启用 `systemd` 沙箱加固
+  - 创建低权限系统用户 `kiro-rs` 并启用 `systemd` 沙箱加固（自动识别 LXC/OpenVZ 等受限容器并自适应降级挂载命名空间，防止 `226/NAMESPACE` 启动报错）
 - **重点支持 SOCKS5 / 指定出口 IP**：
   - 支持全局 `socks5h://`（推荐，远程解析 DNS 防泄漏）、`socks5://`、`http://`、`https://` 及逗号分隔多代理池
   - 配置后立即通过 `curl` 实测连通性并回显实际出口公网 IP

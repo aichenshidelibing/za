@@ -2,17 +2,19 @@
 # ==============================================================================
 # kiro.rs Debian / Ubuntu 交互式一键安装脚本 (Prebuilt Binary + Systemd + SOCKS5 + 日志轮换)
 # 项目地址: https://github.com/hank9999/kiro.rs
-# 适用系统: Debian 10/11/12/13+、Ubuntu 20.04/22.04/24.04+ (x86_64 / arm64)
+# 适用系统: Debian 10/11/12/13+、Ubuntu 20.04/22.04/24.04+ (amd64 / arm64)
 #
 # 功能特性:
-#   1. 深度适配 Debian / Ubuntu: 自动检测发行版并通过 apt-get 补齐基础依赖与 CA 证书
-#   2. 自动识别 CPU 架构 (amd64 / arm64) 从 GitHub Releases 下载预编译二进制
-#      (优先 musl 静态构建避免老版本 glibc 兼容问题，并带自定义链接 / 本地文件 / Docker 提取兜底)
+#   1. 深度适配 Debian / Ubuntu: 自动检测发行版并通过 apt-get 补齐基础依赖、jq、musl 与 CA 证书
+#   2. 自动识别 CPU 架构 (amd64 / arm64) 获取官方预编译二进制:
+#      • 优先查询 GitHub Releases 预编译包
+#      • 若 Releases 未挂载二进制，免装 Docker 直接通过 HTTPS 从官方 GHCR 镜像层提取原生二进制
+#      • 另带自定义下载 URL / 本地文件 / Docker 容器提取多重兜底
 #   3. 交互式配置，默认安装目录 /opt/kiro-rs (可自定义)
 #   4. 自动在 40000-60000 中随机选择未被占用的高位端口，并支持自动通过 UFW 放行
 #   5. 自动随机生成高强度 apiKey 与 adminApiKey (可自定义)
 #   6. 重点支持 SOCKS5h / SOCKS5 / HTTP 代理配置 (支持账密、多代理池及出口 IP 实测)
-#   7. 自动创建带安全加固的 systemd 服务 + 全局便捷运维命令 kiro-ctl
+#   7. 自动创建自适应 systemd 服务 (自动兼容 KVM 与 LXC/OpenVZ 容器) + 全局命令 kiro-ctl
 #   8. 自带零依赖日志轮换定时器: 自动保留/覆盖 12 小时内日志 + 硬性总大小上限覆盖
 # ==============================================================================
 
@@ -37,11 +39,14 @@ section() {
     echo -e "${CYAN}${BOLD}============================================================${NC}"
 }
 
-# ----------------------------- 通用工具函数 -----------------------------------
+# ----------------------------- 全局变量与通用工具 -----------------------------
 REPO="hank9999/kiro.rs"
+GHCR_REPO="hank9999/kiro-rs"
 SERVICE_NAME="kiro-rs"
 SERVICE_USER="kiro-rs"
 TMP_DIR=""
+IS_DEB_UBUNTU=0
+BINARY_FROM_GHCR=0
 
 cleanup() {
     if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then
@@ -50,23 +55,40 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 兼容 curl | bash 场景的交互式读取
+# 纯 Bash 去除首尾空白 (避免 xargs 遇到单双引号或反斜杠报错崩溃)
+trim_ws() {
+    local s="${1:-}"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "${s}"
+}
+
+# 真实检测当前进程是否拥有可打开的控制终端 (避免无 PTY 时 /dev/tty 报 ENXIO 崩溃)
+has_tty() {
+    ( : < /dev/tty ) 2>/dev/null
+}
+
+# 兼容 curl | bash 及无 PTY 场景的交互式读取
 prompt_read() {
     local prompt_msg="$1"
     local default_val="${2:-}"
     local var_name="$3"
     local input=""
 
-    if [[ -n "${default_val}" ]]; then
-        printf "%b" "${BOLD}${prompt_msg}${NC} [默认: ${CYAN}${default_val}${NC}]: " > /dev/tty 2>/dev/null || printf "%b" "${BOLD}${prompt_msg}${NC} [默认: ${CYAN}${default_val}${NC}]: "
+    if has_tty; then
+        if [[ -n "${default_val}" ]]; then
+            printf "%b" "${BOLD}${prompt_msg}${NC} [默认: ${CYAN}${default_val}${NC}]: " > /dev/tty
+        else
+            printf "%b" "${BOLD}${prompt_msg}${NC}: " > /dev/tty
+        fi
+        IFS= read -r input < /dev/tty || true
     else
-        printf "%b" "${BOLD}${prompt_msg}${NC}: " > /dev/tty 2>/dev/null || printf "%b" "${BOLD}${prompt_msg}${NC}: "
-    fi
-
-    if [[ -r /dev/tty ]]; then
-        IFS= read -r input < /dev/tty
-    else
-        IFS= read -r input
+        if [[ -n "${default_val}" ]]; then
+            printf "%b" "${BOLD}${prompt_msg}${NC} [默认: ${CYAN}${default_val}${NC}]: "
+        else
+            printf "%b" "${BOLD}${prompt_msg}${NC}: "
+        fi
+        IFS= read -r input || true
     fi
 
     if [[ -z "${input}" ]]; then
@@ -80,12 +102,13 @@ prompt_secret() {
     local var_name="$2"
     local input=""
 
-    printf "%b" "${BOLD}${prompt_msg}${NC}: " > /dev/tty 2>/dev/null || printf "%b" "${BOLD}${prompt_msg}${NC}: "
-    if [[ -r /dev/tty ]]; then
-        IFS= read -rs input < /dev/tty
+    if has_tty; then
+        printf "%b" "${BOLD}${prompt_msg}${NC}: " > /dev/tty
+        IFS= read -rs input < /dev/tty || true
         echo "" > /dev/tty
     else
-        IFS= read -rs input
+        printf "%b" "${BOLD}${prompt_msg}${NC}: "
+        IFS= read -rs input || true
         echo ""
     fi
     printf -v "${var_name}" '%s' "${input}"
@@ -107,22 +130,26 @@ generate_secret() {
     if command -v openssl >/dev/null 2>&1; then
         rand_str="$(openssl rand -hex 24)"
     else
-        rand_str="$(tr -dc 'a-f0-9' </dev/urandom | head -c 48 || true)"
+        rand_str="$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
     fi
     printf '%s-%s' "${prefix}" "${rand_str}"
 }
 
+# set -e 安全的端口占用检测 (自适应 ss 各版本列数)
 is_port_in_use() {
     local port="$1"
     if command -v ss >/dev/null 2>&1; then
-        ss -H -tuln 2>/dev/null | awk '{print $5}' | grep -qE "(:|^)${port}$"
-        return $?
+        if ss -H -tuln 2>/dev/null | awk '{print $(NF-1)}' | grep -qE "(:|^|\\])${port}$"; then
+            return 0
+        fi
+        return 1
     elif command -v netstat >/dev/null 2>&1; then
-        netstat -tuln 2>/dev/null | awk '{print $4}' | grep -qE "(:|^)${port}$"
-        return $?
-    else
+        if netstat -tuln 2>/dev/null | awk '{print $4}' | grep -qE "(:|^|\\])${port}$"; then
+            return 0
+        fi
         return 1
     fi
+    return 1
 }
 
 pick_random_port() {
@@ -170,15 +197,14 @@ check_environment() {
         DISTRO_PRETTY="${PRETTY_NAME:-${ID:-Linux}}"
     fi
 
-    local is_deb_ubuntu=0
     case "${DISTRO_ID}" in
         debian|ubuntu)
-            is_deb_ubuntu=1
+            IS_DEB_UBUNTU=1
             ok "检测到系统: ${DISTRO_PRETTY}"
             ;;
         *)
             if [[ "${ID_LIKE:-}" == *debian* || "${ID_LIKE:-}" == *ubuntu* ]] && command -v apt-get >/dev/null 2>&1; then
-                is_deb_ubuntu=1
+                IS_DEB_UBUNTU=1
                 ok "检测到 Debian/Ubuntu 系系统: ${DISTRO_PRETTY}"
             else
                 warn "当前系统 (${DISTRO_PRETTY}) 不是 Debian/Ubuntu，脚本仍尝试兼容运行。"
@@ -191,13 +217,14 @@ check_environment() {
         exit 1
     fi
 
-    # Debian / Ubuntu 自动通过 apt-get 补齐缺失依赖 (含 ca-certificates / ss / unzip / openssl 等)
-    if (( is_deb_ubuntu == 1 )) && command -v apt-get >/dev/null 2>&1; then
+    # Debian / Ubuntu 自动通过 apt-get 补齐缺失依赖 (含 ca-certificates / jq / ss / unzip / openssl 等)
+    if (( IS_DEB_UBUNTU == 1 )) && command -v apt-get >/dev/null 2>&1; then
         local apt_pkgs=()
         command -v curl    >/dev/null 2>&1 || apt_pkgs+=(curl)
         command -v tar     >/dev/null 2>&1 || apt_pkgs+=(tar)
         command -v unzip   >/dev/null 2>&1 || apt_pkgs+=(unzip)
         command -v openssl >/dev/null 2>&1 || apt_pkgs+=(openssl)
+        command -v jq      >/dev/null 2>&1 || apt_pkgs+=(jq)
         command -v ss      >/dev/null 2>&1 || apt_pkgs+=(iproute2)
         command -v xz      >/dev/null 2>&1 || apt_pkgs+=(xz-utils)
         command -v flock   >/dev/null 2>&1 || apt_pkgs+=(util-linux)
@@ -206,11 +233,19 @@ check_environment() {
         fi
 
         if [[ ${#apt_pkgs[@]} -gt 0 ]]; then
-            info "检测到缺失基础组件: ${apt_pkgs[*]}，正在通过 apt-get 自动安装..."
+            info "检测到缺失基础组件 (${apt_pkgs[*]})，正在通过 apt-get 自动安装..."
             export DEBIAN_FRONTEND=noninteractive
-            apt-get update -qq
-            apt-get install -y -qq --no-install-recommends "${apt_pkgs[@]}"
-            ok "基础依赖安装完成。"
+            if ! apt-get update -qq; then
+                warn "apt-get update 返回非零状态 (可能存在失效的第三方 PPA 源)，继续尝试安装基础包..."
+            fi
+            if ! apt-get install -y -qq --no-install-recommends "${apt_pkgs[@]}"; then
+                warn "部分组件通过 apt-get 批量安装失败，尝试逐个安装关键组件..."
+                local pkg
+                for pkg in "${apt_pkgs[@]}"; do
+                    apt-get install -y -qq --no-install-recommends "${pkg}" 2>/dev/null || true
+                done
+            fi
+            ok "基础依赖检查与补齐完成。"
         fi
     fi
 
@@ -222,7 +257,7 @@ check_environment() {
         fi
     done
     if [[ ${#missing_cmds[@]} -gt 0 ]]; then
-        err "缺少必要基础命令: ${missing_cmds[*]}，请先安装后重试 (sudo apt update && sudo apt install -y ${missing_cmds[*]})。"
+        err "缺少必要基础命令: ${missing_cmds[*]}，请先手动安装后重试 (sudo apt update && sudo apt install -y ${missing_cmds[*]})。"
         exit 1
     fi
 
@@ -231,10 +266,12 @@ check_environment() {
     case "${raw_arch}" in
         x86_64|amd64)
             ARCH="x86_64"
-            ARCH_REGEX='(x86_64|amd64)'
+            OCI_ARCH="amd64"
+            ARCH_REGEX='(x86_64|amd64|x64)'
             ;;
         aarch64|arm64)
             ARCH="aarch64"
+            OCI_ARCH="arm64"
             ARCH_REGEX='(aarch64|arm64)'
             ;;
         *)
@@ -246,7 +283,38 @@ check_environment() {
     ok "环境检查通过: ${DISTRO_PRETTY} (${ARCH}), systemd 可用"
 }
 
-# ----------------------------- 2. 二进制下载与提取 ----------------------------
+# ----------------------------- 2. 二进制兼容性检查与提取 -----------------------
+verify_binary_compat() {
+    local bin_path="$1"
+
+    # 若二进制源自 Alpine 编译 (动态链接 ld-musl-*.so.1)，在 Debian/Ubuntu 上自动补装轻量的 musl 运行库
+    if grep -qa 'ld-musl-' "${bin_path}" 2>/dev/null; then
+        if ! "${bin_path}" --help >/dev/null 2>&1; then
+            if (( IS_DEB_UBUNTU == 1 )) && command -v apt-get >/dev/null 2>&1; then
+                info "检测到二进制使用 musl 动态链接器，正在通过 apt-get 自动安装 musl 运行库..."
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get update -qq 2>/dev/null || true
+                apt-get install -y -qq --no-install-recommends musl || true
+            fi
+        fi
+    fi
+
+    if "${bin_path}" --help >/dev/null 2>&1; then
+        return 0
+    fi
+
+    local rc=0
+    local err_out=""
+    err_out="$("${bin_path}" --help 2>&1)" || rc=$?
+
+    if (( rc == 126 || rc == 127 )) || printf '%s' "${err_out}" | grep -qiE 'GLIBC_|CXXABI_|No such file or directory|cannot execute|Exec format error|Syntax error'; then
+        err "二进制无法在当前系统上执行 (退出码 ${rc}，可能是架构或 glibc/musl 动态库不匹配):"
+        echo "  ${err_out}" >&2
+        return 1
+    fi
+    return 0
+}
+
 extract_binary_from_archive() {
     local archive_path="$1"
     local dest_bin="$2"
@@ -282,7 +350,7 @@ extract_binary_from_archive() {
     esac
 
     local found_bin=""
-    found_bin="$(find "${work_dir}" -type f \( -name "kiro-rs" -o -name "kiro*" \) ! -name "*.json" ! -name "*.md" ! -name "*.txt" | head -n 1 || true)"
+    found_bin="$(find "${work_dir}" -type f \( -name "kiro-rs" -o -name "kiro*" \) ! -name "*.json" ! -name "*.md" ! -name "*.txt" ! -name "*.toml" ! -name "*.yaml" ! -name "*.yml" | head -n 1 || true)"
     if [[ -z "${found_bin}" ]]; then
         # 兜底：找体积最大的常规文件
         found_bin="$(find "${work_dir}" -type f -printf '%s %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
@@ -299,19 +367,138 @@ extract_binary_from_archive() {
     return $?
 }
 
-verify_binary_compat() {
-    local bin_path="$1"
-    # 检测在当前 Debian/Ubuntu 的 glibc 版本下是否能正常执行
-    if ! "${bin_path}" --help >/dev/null 2>&1; then
-        local err_out=""
-        err_out="$("${bin_path}" --help 2>&1 || true)"
-        if printf '%s' "${err_out}" | grep -qiE 'GLIBC_|not found|cannot execute'; then
-            err "二进制与当前系统库不兼容 (常见于老版本 Debian/Ubuntu 的 glibc 过低):"
-            echo "  ${err_out}" >&2
+# 免 Docker 直接通过 HTTPS 从 GHCR 官方 OCI 镜像提取原生 Linux 二进制
+download_binary_from_ghcr_http() {
+    local dest_bin="$1"
+    local image_tag="${2:-latest}"
+
+    local curl_proxy_args=()
+    if [[ -n "${DOWNLOAD_PROXY:-}" ]]; then
+        curl_proxy_args=(-x "${DOWNLOAD_PROXY}")
+        if [[ -n "${DOWNLOAD_PROXY_USER:-}" ]]; then
+            curl_proxy_args+=(--proxy-user "${DOWNLOAD_PROXY_USER}:${DOWNLOAD_PROXY_PASS:-}")
+        fi
+    fi
+
+    info "正在通过 HTTPS 免 Docker 从官方镜像仓库 (ghcr.io/${GHCR_REPO}:${image_tag}) 获取 ${OCI_ARCH} 预编译二进制..."
+
+    local token_json="" ghcr_token=""
+    token_json="$(curl -fsSL --connect-timeout 15 --max-time 30 ${curl_proxy_args[@]+"${curl_proxy_args[@]}"} \
+        "https://ghcr.io/token?service=ghcr.io&scope=repository:${GHCR_REPO}:pull" 2>/dev/null || true)"
+    if [[ -z "${token_json}" ]]; then
+        warn "无法连接 ghcr.io 获取匿名访问令牌。"
+        return 1
+    fi
+
+    if command -v jq >/dev/null 2>&1; then
+        ghcr_token="$(printf '%s' "${token_json}" | jq -r '.token // empty' 2>/dev/null || true)"
+    elif command -v python3 >/dev/null 2>&1; then
+        ghcr_token="$(printf '%s' "${token_json}" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("token",""))' 2>/dev/null || true)"
+    else
+        ghcr_token="$(printf '%s' "${token_json}" | grep -oE '"token"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | sed -E 's/.*"([^"]+)"/\1/' || true)"
+    fi
+
+    if [[ -z "${ghcr_token}" ]]; then
+        warn "解析 ghcr.io 访问令牌失败。"
+        return 1
+    fi
+
+    local accept_hdr="application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+    local index_json=""
+    index_json="$(curl -fsSL --connect-timeout 15 --max-time 30 ${curl_proxy_args[@]+"${curl_proxy_args[@]}"} \
+        -H "Authorization: Bearer ${ghcr_token}" \
+        -H "Accept: ${accept_hdr}" \
+        "https://ghcr.io/v2/${GHCR_REPO}/manifests/${image_tag}" 2>/dev/null || true)"
+
+    if [[ -z "${index_json}" ]]; then
+        warn "拉取 ghcr.io 镜像清单失败。"
+        return 1
+    fi
+
+    local manifest_json="${index_json}"
+    local plat_digest=""
+    if command -v jq >/dev/null 2>&1; then
+        if printf '%s' "${index_json}" | jq -e '.manifests != null' >/dev/null 2>&1; then
+            plat_digest="$(printf '%s' "${index_json}" | jq -r --arg arch "${OCI_ARCH}" \
+                '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest' | head -n 1 || true)"
+        fi
+    elif command -v python3 >/dev/null 2>&1; then
+        plat_digest="$(printf '%s' "${index_json}" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+for m in d.get('manifests', []):
+    p = m.get('platform', {})
+    if p.get('os') == 'linux' and p.get('architecture') == '${OCI_ARCH}':
+        print(m.get('digest', ''))
+        break
+" 2>/dev/null || true)"
+    fi
+
+    if [[ -n "${plat_digest}" ]]; then
+        manifest_json="$(curl -fsSL --connect-timeout 15 --max-time 30 ${curl_proxy_args[@]+"${curl_proxy_args[@]}"} \
+            -H "Authorization: Bearer ${ghcr_token}" \
+            -H "Accept: ${accept_hdr}" \
+            "https://ghcr.io/v2/${GHCR_REPO}/manifests/${plat_digest}" 2>/dev/null || true)"
+        if [[ -z "${manifest_json}" ]]; then
+            warn "拉取架构 (${OCI_ARCH}) 镜像层清单失败。"
             return 1
         fi
     fi
-    return 0
+
+    local layer_digests=()
+    if command -v jq >/dev/null 2>&1; then
+        mapfile -t layer_digests < <(printf '%s' "${manifest_json}" | jq -r '.layers[]?.digest // empty' | tac)
+    elif command -v python3 >/dev/null 2>&1; then
+        mapfile -t layer_digests < <(printf '%s' "${manifest_json}" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+for l in reversed(d.get('layers', [])):
+    if l.get('digest'):
+        print(l['digest'])
+" 2>/dev/null)
+    else
+        mapfile -t layer_digests < <(printf '%s\n' "${manifest_json}" | grep -oE 'sha256:[a-f0-9]{64}' | tac)
+    fi
+
+    if [[ ${#layer_digests[@]} -eq 0 ]]; then
+        warn "未能从镜像清单中解析到任何镜像层。"
+        return 1
+    fi
+
+    local ghcr_work="${TMP_DIR}/ghcr_layer"
+    local digest layer_tar bin_entry
+    for digest in "${layer_digests[@]}"; do
+        [[ -z "${digest}" ]] && continue
+        rm -rf "${ghcr_work}"
+        mkdir -p "${ghcr_work}"
+        layer_tar="${ghcr_work}/layer.blob"
+
+        if ! curl -fL --progress-bar --connect-timeout 20 ${curl_proxy_args[@]+"${curl_proxy_args[@]}"} \
+            -H "Authorization: Bearer ${ghcr_token}" \
+            -o "${layer_tar}" \
+            "https://ghcr.io/v2/${GHCR_REPO}/blobs/${digest}"; then
+            continue
+        fi
+
+        bin_entry="$(tar -tf "${layer_tar}" 2>/dev/null | grep -E '(^|/)kiro-rs$' | head -n 1 || true)"
+        if [[ -n "${bin_entry}" ]]; then
+            tar -xf "${layer_tar}" -C "${ghcr_work}" "${bin_entry}"
+            cp -f "${ghcr_work}/${bin_entry}" "${dest_bin}.new"
+            chmod 755 "${dest_bin}.new"
+            mv -f "${dest_bin}.new" "${dest_bin}"
+            rm -rf "${ghcr_work}"
+            if verify_binary_compat "${dest_bin}"; then
+                BINARY_FROM_GHCR=1
+                ok "已成功从官方 GHCR 镜像层提取原生二进制: ${dest_bin}"
+                return 0
+            else
+                return 1
+            fi
+        fi
+    done
+
+    warn "在镜像层中未找到 kiro-rs 可执行文件。"
+    return 1
 }
 
 extract_binary_from_docker_image() {
@@ -319,19 +506,19 @@ extract_binary_from_docker_image() {
     local image_ref="${2:-ghcr.io/hank9999/kiro-rs:latest}"
 
     if ! command -v docker >/dev/null 2>&1; then
-        err "当前系统未安装 Docker，无法使用镜像提取方式。"
+        err "当前系统未安装 Docker，无法使用本地 Docker 客户端提取。"
         return 1
     fi
 
-    info "正在拉取镜像 ${image_ref} 并提取 kiro-rs 二进制..."
+    info "正在通过 Docker 拉取镜像 ${image_ref} 并提取 kiro-rs 二进制..."
     docker pull "${image_ref}"
 
     local cid
     cid="$(docker create "${image_ref}")"
     local export_dir="${TMP_DIR}/docker_export"
+    rm -rf "${export_dir}"
     mkdir -p "${export_dir}"
 
-    # 从导出的容器文件系统中定位 kiro-rs 二进制
     local bin_in_tar=""
     bin_in_tar="$(docker export "${cid}" | tar -t | grep -E '(^|/)kiro-rs$' | head -n 1 || true)"
     if [[ -z "${bin_in_tar}" ]]; then
@@ -347,8 +534,17 @@ extract_binary_from_docker_image() {
     chmod 755 "${dest_bin}.new"
     mv -f "${dest_bin}.new" "${dest_bin}"
     verify_binary_compat "${dest_bin}" || return 1
-    ok "已从镜像提取二进制并清理临时容器。"
+    BINARY_FROM_GHCR=1
+    ok "已从 Docker 镜像提取二进制并清理临时容器。"
     return 0
+}
+
+reconcile_ghcr_tls_backend() {
+    # 官方 Dockerfile 编译时带了 --no-default-features (仅含 rustls，未编译 native-tls)
+    if (( BINARY_FROM_GHCR == 1 )) && [[ "${TLS_BACKEND}" == "native-tls" ]]; then
+        warn "官方 GHCR 预编译二进制仅内置 rustls 后端 (未编译 native-tls)，已自动切换 tlsBackend 为 rustls 以保证服务正常启动。"
+        TLS_BACKEND="rustls"
+    fi
 }
 
 download_kiro_binary() {
@@ -356,10 +552,12 @@ download_kiro_binary() {
     section "3. 下载 kiro.rs 预编译二进制 (方式 A)"
 
     TMP_DIR="$(mktemp -d)"
+    BINARY_FROM_GHCR=0
 
     local gh_mirror=""
-    info "如果服务器访问 GitHub 较慢，可输入下载加速前缀 (例如 https://gh-proxy.com/ )，直连请直接回车。"
+    info "如果服务器访问 GitHub 较慢，可输入 GitHub 下载加速前缀 (例如 https://gh-proxy.com/ )，直连请直接回车。"
     prompt_read "GitHub 加速前缀 (可留空)" "" gh_mirror
+    gh_mirror="$(trim_ws "${gh_mirror}")"
     if [[ -n "${gh_mirror}" && "${gh_mirror}" != */ ]]; then
         gh_mirror="${gh_mirror}/"
     fi
@@ -386,16 +584,24 @@ download_kiro_binary() {
 
     local asset_url=""
     if [[ -n "${api_json}" ]]; then
-        local all_urls
-        all_urls="$(printf '%s\n' "${api_json}" \
-            | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+"' \
-            | sed -E 's/.*"([^"]+)"/\1/' \
-            | grep -i 'linux' \
-            | grep -iE "${ARCH_REGEX}" \
-            | grep -ivE '\.(sha256|sha512|sig|asc|txt|deb|rpm)$' || true)"
+        local all_urls=""
+        if command -v jq >/dev/null 2>&1; then
+            all_urls="$(printf '%s\n' "${api_json}" \
+                | jq -r 'if type=="array" then .[].assets[]?.browser_download_url else .assets[]?.browser_download_url end // empty' 2>/dev/null \
+                | grep -i 'linux' \
+                | grep -iE "${ARCH_REGEX}" \
+                | grep -ivE '\.(sha256|sha512|sig|asc|txt|deb|rpm)$' || true)"
+        else
+            all_urls="$(printf '%s\n' "${api_json}" \
+                | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+"' \
+                | sed -E 's/.*"([^"]+)"/\1/' \
+                | grep -i 'linux' \
+                | grep -iE "${ARCH_REGEX}" \
+                | grep -ivE '\.(sha256|sha512|sig|asc|txt|deb|rpm)$' || true)"
+        fi
 
         if [[ -n "${all_urls}" ]]; then
-            # 优先 musl（跨 glibc 版本兼容性最好），其次 gnu，最后任意匹配项
+            # 优先 musl，其次 gnu，最后任意匹配项
             asset_url="$(printf '%s\n' "${all_urls}" | grep -i 'musl' | head -n 1 || true)"
             if [[ -z "${asset_url}" ]]; then
                 asset_url="$(printf '%s\n' "${all_urls}" | grep -i 'gnu' | head -n 1 || true)"
@@ -409,10 +615,10 @@ download_kiro_binary() {
     if [[ -n "${asset_url}" ]]; then
         local final_url="${gh_mirror}${asset_url}"
         local filename
-        filename="$(basename "${asset_url}")"
+        filename="$(basename "${asset_url%%\?*}")"
         local dl_path="${TMP_DIR}/${filename}"
 
-        info "找到匹配架构 (${ARCH}) 的预编译包:"
+        info "找到匹配架构 (${ARCH}) 的 Releases 预编译包:"
         echo -e "  ${CYAN}${final_url}${NC}"
         if curl -fL --progress-bar --connect-timeout 20 ${curl_proxy_args[@]+"${curl_proxy_args[@]}"} -o "${dl_path}" "${final_url}"; then
             if extract_binary_from_archive "${dl_path}" "${dest_bin}"; then
@@ -420,26 +626,45 @@ download_kiro_binary() {
                 return 0
             fi
         fi
-        warn "自动下载或解压失败，进入备用获取方式。"
+        warn "从 GitHub Releases 下载或解压失败，自动切换至官方 GHCR 预编译源..."
     else
-        warn "GitHub Releases 未返回匹配 Linux (${ARCH}) 的预编译资产 (部分版本可能仅发布在 Actions 或 Docker 镜像)。"
+        info "当前版本 GitHub Releases 未直接挂载二进制资产，自动从官方 GHCR 仓库获取预编译二进制..."
     fi
 
-    # 兜底菜单
+    # 自动免 Docker 从官方 ghcr.io/hank9999/kiro-rs:latest 提取预编译二进制
+    if download_binary_from_ghcr_http "${dest_bin}" "latest"; then
+        reconcile_ghcr_tls_backend
+        return 0
+    fi
+
+    warn "自动获取官方预编译二进制未成功，请使用下方备用获取方式。"
+
+    # 手动兜底菜单
     while true; do
         echo ""
         echo -e "${BOLD}请选择备用获取方式:${NC}"
-        echo "  [1] 输入自定义下载 URL (支持二进制 / .tar.gz / .zip，例如 Actions 或中转链接)"
-        echo "  [2] 指定本机已下载好的 kiro-rs 文件路径"
-        echo "  [3] 从官方 Docker 镜像 (ghcr.io/hank9999/kiro-rs:latest) 提取原生二进制 (仍用 systemd 运行)"
-        echo "  [4] 退出安装"
+        echo "  [1] 重试免 Docker 从官方 GHCR 镜像提取 (可指定版本 tag，如 latest 或 v2026.3.1)"
+        echo "  [2] 输入自定义下载 URL (支持裸二进制 / .tar.gz / .zip)"
+        echo "  [3] 指定本机已上传的 kiro-rs 文件或压缩包路径"
+        echo "  [4] 通过本机 Docker 客户端拉取镜像并提取"
+        echo "  [5] 退出安装"
 
         local fallback_choice=""
-        prompt_read "请选择 [1-4]" "1" fallback_choice
+        prompt_read "请选择 [1-5]" "1" fallback_choice
         case "${fallback_choice}" in
             1)
+                local target_tag=""
+                prompt_read "请输入官方镜像版本 Tag" "latest" target_tag
+                target_tag="$(trim_ws "${target_tag}")"
+                if download_binary_from_ghcr_http "${dest_bin}" "${target_tag:-latest}"; then
+                    reconcile_ghcr_tls_backend
+                    return 0
+                fi
+                ;;
+            2)
                 local custom_url=""
                 prompt_read "请输入完整下载 URL" "" custom_url
+                custom_url="$(trim_ws "${custom_url}")"
                 if [[ -z "${custom_url}" ]]; then
                     warn "URL 不能为空。"
                     continue
@@ -457,9 +682,10 @@ download_kiro_binary() {
                     warn "下载失败，请检查 URL 或网络。"
                 fi
                 ;;
-            2)
+            3)
                 local local_path=""
-                prompt_read "请输入本地文件路径" "" local_path
+                prompt_read "请输入本地文件完整路径" "" local_path
+                local_path="$(trim_ws "${local_path}")"
                 if [[ ! -f "${local_path}" ]]; then
                     warn "文件不存在: ${local_path}"
                     continue
@@ -469,20 +695,22 @@ download_kiro_binary() {
                     return 0
                 fi
                 ;;
-            3)
+            4)
                 local img_tag=""
-                prompt_read "请输入镜像地址" "ghcr.io/hank9999/kiro-rs:latest" img_tag
+                prompt_read "请输入完整镜像地址" "ghcr.io/hank9999/kiro-rs:latest" img_tag
+                img_tag="$(trim_ws "${img_tag}")"
                 if extract_binary_from_docker_image "${dest_bin}" "${img_tag}"; then
+                    reconcile_ghcr_tls_backend
                     ok "二进制文件已就绪: ${dest_bin}"
                     return 0
                 fi
                 ;;
-            4)
+            5)
                 err "用户取消安装。"
                 exit 1
                 ;;
             *)
-                warn "无效选项，请输入 1-4。"
+                warn "无效选项，请输入 1-5。"
                 ;;
         esac
     done
@@ -494,9 +722,9 @@ test_proxy_egress() {
     local p_user="${2:-}"
     local p_pass="${3:-}"
 
-    # 若是多代理池(逗号分隔)，取第一个进行连通性测试
-    local first_proxy
-    first_proxy="$(printf '%s' "${raw_proxy_url}" | awk -F',' '{print $1}' | xargs)"
+    # 若是多代理池(逗号分隔)，安全取第一个地址并去除首尾空白 (不使用 xargs)
+    local first_proxy="${raw_proxy_url%%,*}"
+    first_proxy="$(trim_ws "${first_proxy}")"
 
     local curl_args=(--silent --show-error --connect-timeout 8 --max-time 12 -x "${first_proxy}")
     if [[ -n "${p_user}" ]]; then
@@ -506,8 +734,10 @@ test_proxy_egress() {
     info "正在通过代理 (${first_proxy}) 检测连通性与出口 IP ..."
     local egress_ip=""
     egress_ip="$(curl "${curl_args[@]}" "https://api.ipify.org" 2>/dev/null || true)"
+    egress_ip="$(trim_ws "${egress_ip}")"
     if [[ -z "${egress_ip}" ]]; then
         egress_ip="$(curl "${curl_args[@]}" "https://ifconfig.me/ip" 2>/dev/null || true)"
+        egress_ip="$(trim_ws "${egress_ip}")"
     fi
 
     if [[ -n "${egress_ip}" ]]; then
@@ -527,8 +757,12 @@ collect_configuration() {
 
     # 安装目录
     prompt_read "安装目录" "/opt/kiro-rs" INSTALL_DIR
+    INSTALL_DIR="$(trim_ws "${INSTALL_DIR}")"
     INSTALL_DIR="${INSTALL_DIR%/}"
-    [[ -z "${INSTALL_DIR}" ]] && INSTALL_DIR="/opt/kiro-rs"
+    if [[ -z "${INSTALL_DIR}" || "${INSTALL_DIR}" == "/" ]]; then
+        warn "安装目录不能为根目录，已重置为 /opt/kiro-rs"
+        INSTALL_DIR="/opt/kiro-rs"
+    fi
 
     # 监听地址
     echo ""
@@ -537,6 +771,7 @@ collect_configuration() {
     echo "  [2] 127.0.0.1 (仅允许本机访问，适合配合 Nginx/Caddy 反代)"
     local host_choice=""
     prompt_read "请选择监听模式 [1-2] 或直接输入指定 IP" "1" host_choice
+    host_choice="$(trim_ws "${host_choice}")"
     case "${host_choice}" in
         1) LISTEN_HOST="0.0.0.0" ;;
         2) LISTEN_HOST="127.0.0.1" ;;
@@ -548,9 +783,16 @@ collect_configuration() {
     random_port="$(pick_random_port)"
     while true; do
         prompt_read "监听端口 (已从 40000-60000 随机挑选空闲端口)" "${random_port}" LISTEN_PORT
-        if [[ "${LISTEN_PORT}" =~ ^[0-9]+$ ]] && (( LISTEN_PORT >= 1 && LISTEN_PORT <= 65535 )); then
+        LISTEN_PORT="$(trim_ws "${LISTEN_PORT}")"
+        if [[ "${LISTEN_PORT}" =~ ^[0-9]+$ ]] && (( 10#${LISTEN_PORT} >= 1 && 10#${LISTEN_PORT} <= 65535 )); then
+            LISTEN_PORT="$(( 10#${LISTEN_PORT} ))"
             if is_port_in_use "${LISTEN_PORT}"; then
-                warn "端口 ${LISTEN_PORT} 似乎已被占用，请更换一个端口。"
+                warn "端口 ${LISTEN_PORT} 当前已被占用 (若为旧版 kiro-rs 占用，可先执行 systemctl stop kiro-rs 或换一个端口)。"
+                local force_port=""
+                prompt_read "是否仍强制使用端口 ${LISTEN_PORT} ? [y/N]" "N" force_port
+                if [[ "${force_port}" =~ ^[Yy]$ ]]; then
+                    break
+                fi
                 random_port="$(pick_random_port)"
             else
                 break
@@ -576,6 +818,7 @@ collect_configuration() {
     # 区域与调度策略
     echo ""
     prompt_read "默认 AWS / Kiro 区域 (region)" "us-east-1" KIRO_REGION
+    KIRO_REGION="$(trim_ws "${KIRO_REGION}")"
 
     echo -e "${BOLD}多账号调度模式 (loadBalancingMode):${NC}"
     echo "  [1] priority (默认，按优先级依次使用，限流/失败自动切换下一个)"
@@ -588,6 +831,7 @@ collect_configuration() {
     esac
 
     prompt_read "默认上游端点 (defaultEndpoint: ide / cli)" "ide" DEFAULT_ENDPOINT
+    DEFAULT_ENDPOINT="$(trim_ws "${DEFAULT_ENDPOINT}")"
 
     local thinking_choice=""
     prompt_read "是否开启非流式 <thinking> 标签解析 (extractThinking) [Y/n]" "Y" thinking_choice
@@ -603,8 +847,8 @@ collect_configuration() {
     echo "  • 全局代理: 设置后，所有未单独指定代理的账号都会通过该代理的出口 IP 访问上游。"
     echo "  • 支持 socks5h:// (推荐，远程解析 DNS 防泄漏)、socks5://、http://、https://。"
     echo "  • 多代理池: 支持用英文逗号分隔多个代理地址，实现自动故障转移。"
-    echo "  • 单账号独立 IP: 启动后可在 /admin 网页后台或 credentials.json 中为每个账号单独绑定"
-    echo "    不同 SOCKS5 代理；若某账号填 \"direct\"，则强制跳过全局代理走本机直连。"
+    echo "  • 单账号独立 IP: 启动后可在 /admin 网页后台为每个账号单独绑定不同 SOCKS5 代理；"
+    echo "    若某账号填 \"direct\"，则强制跳过全局代理走本机直连。"
     echo ""
 
     PROXY_URL=""
@@ -636,6 +880,7 @@ collect_configuration() {
                 echo -e "  示例 (带账密): ${CYAN}socks5h://user:pass@1.2.3.4:1080${NC}"
                 echo -e "  示例 (多代理池): ${CYAN}socks5h://1.2.3.4:1080,socks5h://5.6.7.8:1080${NC}"
                 prompt_read "请输入完整 proxyUrl" "" PROXY_URL
+                PROXY_URL="$(trim_ws "${PROXY_URL}")"
                 if [[ -z "${PROXY_URL}" ]]; then
                     warn "proxyUrl 不能为空，请重新输入。"
                     continue
@@ -665,10 +910,13 @@ collect_configuration() {
                 local p_host="" p_port=""
                 while [[ -z "${p_host}" ]]; do
                     prompt_read "代理服务器 IP 或域名 (例如 127.0.0.1 或 1.2.3.4)" "" p_host
+                    p_host="$(trim_ws "${p_host}")"
                 done
                 while true; do
                     prompt_read "代理端口" "1080" p_port
-                    if [[ "${p_port}" =~ ^[0-9]+$ ]] && (( p_port >= 1 && p_port <= 65535 )); then
+                    p_port="$(trim_ws "${p_port}")"
+                    if [[ "${p_port}" =~ ^[0-9]+$ ]] && (( 10#${p_port} >= 1 && 10#${p_port} <= 65535 )); then
+                        p_port="$(( 10#${p_port} ))"
                         break
                     fi
                     warn "请输入有效的代理端口 (1-65535)。"
@@ -691,9 +939,9 @@ collect_configuration() {
             if [[ ! "${do_test}" =~ ^[Nn]$ ]]; then
                 if test_proxy_egress "${PROXY_URL}" "${PROXY_USER}" "${PROXY_PASS}"; then
                     local use_for_dl=""
-                    prompt_read "安装时下载 GitHub 二进制是否也走此代理? [y/N]" "N" use_for_dl
+                    prompt_read "安装时拉取 GitHub / GHCR 二进制是否也走此代理? [y/N]" "N" use_for_dl
                     if [[ "${use_for_dl}" =~ ^[Yy]$ ]]; then
-                        DOWNLOAD_PROXY="$(printf '%s' "${PROXY_URL}" | awk -F',' '{print $1}' | xargs)"
+                        DOWNLOAD_PROXY="$(trim_ws "${PROXY_URL%%,*}")"
                         if [[ -n "${PROXY_USER}" && "${DOWNLOAD_PROXY}" != *"@"* ]]; then
                             DOWNLOAD_PROXY_USER="${PROXY_USER}"
                             DOWNLOAD_PROXY_PASS="${PROXY_PASS}"
@@ -717,8 +965,8 @@ collect_configuration() {
     # TLS 后端配置
     echo ""
     echo -e "${BOLD}选择 TLS 后端 (tlsBackend):${NC}"
-    echo "  [1] rustls     (默认，纯 Rust 实现，性能好)"
-    echo "  [2] native-tls (若走代理后出现 TLS 握手/证书报错或 Token 刷新失败，建议选此项)"
+    echo "  [1] rustls     (默认，纯 Rust 实现，兼容所有预编译包与官方镜像)"
+    echo "  [2] native-tls (仅适用于包含 native-tls 特性的构建；若拉取自 GHCR 官方镜像将自动回退为 rustls)"
     local tls_choice=""
     prompt_read "请选择 TLS 后端 [1-2]" "1" tls_choice
     case "${tls_choice}" in
@@ -734,7 +982,9 @@ collect_configuration() {
 
     while true; do
         prompt_read "日志最大保留时长 (小时)" "12" LOG_MAX_AGE_HOURS
-        if [[ "${LOG_MAX_AGE_HOURS}" =~ ^[0-9]+$ ]] && (( LOG_MAX_AGE_HOURS >= 1 )); then
+        LOG_MAX_AGE_HOURS="$(trim_ws "${LOG_MAX_AGE_HOURS}")"
+        if [[ "${LOG_MAX_AGE_HOURS}" =~ ^[0-9]+$ ]] && (( 10#${LOG_MAX_AGE_HOURS} >= 1 )); then
+            LOG_MAX_AGE_HOURS="$(( 10#${LOG_MAX_AGE_HOURS} ))"
             break
         fi
         warn "请输入大于等于 1 的正整数。"
@@ -742,7 +992,9 @@ collect_configuration() {
 
     while true; do
         prompt_read "日志目录总大小上限 (MB，超过自动覆盖最旧日志)" "50" LOG_MAX_TOTAL_MB
-        if [[ "${LOG_MAX_TOTAL_MB}" =~ ^[0-9]+$ ]] && (( LOG_MAX_TOTAL_MB >= 2 )); then
+        LOG_MAX_TOTAL_MB="$(trim_ws "${LOG_MAX_TOTAL_MB}")"
+        if [[ "${LOG_MAX_TOTAL_MB}" =~ ^[0-9]+$ ]] && (( 10#${LOG_MAX_TOTAL_MB} >= 2 )); then
+            LOG_MAX_TOTAL_MB="$(( 10#${LOG_MAX_TOTAL_MB} ))"
             break
         fi
         warn "请输入大于等于 2 的整数 (MB)。"
@@ -761,38 +1013,67 @@ write_config_files() {
     if [[ -f "${cfg_file}" ]]; then
         local bak="${cfg_file}.bak.$(date +%Y%m%d-%H%M%S)"
         cp -f "${cfg_file}" "${bak}"
-        warn "检测到已有 config.json，已备份至: ${bak}"
+        chmod 600 "${bak}"
+        warn "检测到已有 config.json，已安全备份至: ${bak}"
     fi
 
-    # 拼装 JSON 字段（保证严格合法 JSON）
-    {
-        echo "{"
-        printf '  "host": "%s",\n' "$(json_escape "${LISTEN_HOST}")"
-        printf '  "port": %s,\n' "${LISTEN_PORT}"
-        printf '  "apiKey": "%s",\n' "$(json_escape "${API_KEY}")"
-        printf '  "region": "%s",\n' "$(json_escape "${KIRO_REGION}")"
-        printf '  "tlsBackend": "%s",\n' "$(json_escape "${TLS_BACKEND}")"
-        printf '  "loadBalancingMode": "%s",\n' "$(json_escape "${LB_MODE}")"
-        printf '  "defaultEndpoint": "%s",\n' "$(json_escape "${DEFAULT_ENDPOINT}")"
-        if [[ -n "${PROXY_URL}" ]]; then
-            printf '  "proxyUrl": "%s",\n' "$(json_escape "${PROXY_URL}")"
-            if [[ -n "${PROXY_USER}" ]]; then
-                printf '  "proxyUsername": "%s",\n' "$(json_escape "${PROXY_USER}")"
-                printf '  "proxyPassword": "%s",\n' "$(json_escape "${PROXY_PASS}")"
+    if command -v jq >/dev/null 2>&1; then
+        jq -n \
+            --arg host "${LISTEN_HOST}" \
+            --argjson port "${LISTEN_PORT}" \
+            --arg apiKey "${API_KEY}" \
+            --arg region "${KIRO_REGION}" \
+            --arg tlsBackend "${TLS_BACKEND}" \
+            --arg lbMode "${LB_MODE}" \
+            --arg endpoint "${DEFAULT_ENDPOINT}" \
+            --arg proxyUrl "${PROXY_URL}" \
+            --arg proxyUser "${PROXY_USER}" \
+            --arg proxyPass "${PROXY_PASS}" \
+            --arg adminKey "${ADMIN_API_KEY}" \
+            --argjson extractThinking "${EXTRACT_THINKING}" \
+            '{
+                host: $host,
+                port: $port,
+                apiKey: $apiKey,
+                region: $region,
+                tlsBackend: $tlsBackend,
+                loadBalancingMode: $lbMode,
+                defaultEndpoint: $endpoint
+            }
+            + (if $proxyUrl != "" then {proxyUrl: $proxyUrl} else {} end)
+            + (if ($proxyUrl != "" and $proxyUser != "") then {proxyUsername: $proxyUser, proxyPassword: $proxyPass} else {} end)
+            + (if $adminKey != "" then {adminApiKey: $adminKey} else {} end)
+            + {extractThinking: $extractThinking}' > "${cfg_file}"
+    else
+        {
+            echo "{"
+            printf '  "host": "%s",\n' "$(json_escape "${LISTEN_HOST}")"
+            printf '  "port": %s,\n' "${LISTEN_PORT}"
+            printf '  "apiKey": "%s",\n' "$(json_escape "${API_KEY}")"
+            printf '  "region": "%s",\n' "$(json_escape "${KIRO_REGION}")"
+            printf '  "tlsBackend": "%s",\n' "$(json_escape "${TLS_BACKEND}")"
+            printf '  "loadBalancingMode": "%s",\n' "$(json_escape "${LB_MODE}")"
+            printf '  "defaultEndpoint": "%s",\n' "$(json_escape "${DEFAULT_ENDPOINT}")"
+            if [[ -n "${PROXY_URL}" ]]; then
+                printf '  "proxyUrl": "%s",\n' "$(json_escape "${PROXY_URL}")"
+                if [[ -n "${PROXY_USER}" ]]; then
+                    printf '  "proxyUsername": "%s",\n' "$(json_escape "${PROXY_USER}")"
+                    printf '  "proxyPassword": "%s",\n' "$(json_escape "${PROXY_PASS}")"
+                fi
             fi
-        fi
-        if [[ -n "${ADMIN_API_KEY}" ]]; then
-            printf '  "adminApiKey": "%s",\n' "$(json_escape "${ADMIN_API_KEY}")"
-        fi
-        printf '  "extractThinking": %s\n' "${EXTRACT_THINKING}"
-        echo "}"
-    } > "${cfg_file}"
+            if [[ -n "${ADMIN_API_KEY}" ]]; then
+                printf '  "adminApiKey": "%s",\n' "$(json_escape "${ADMIN_API_KEY}")"
+            fi
+            printf '  "extractThinking": %s\n' "${EXTRACT_THINKING}"
+            echo "}"
+        } > "${cfg_file}"
+    fi
 
-    # 校验 JSON 语法 (若系统有 python3 或 jq)
-    if command -v python3 >/dev/null 2>&1; then
+    # 二次校验 JSON 语法
+    if command -v jq >/dev/null 2>&1; then
+        jq empty "${cfg_file}"
+    elif command -v python3 >/dev/null 2>&1; then
         python3 -m json.tool "${cfg_file}" >/dev/null
-    elif command -v jq >/dev/null 2>&1; then
-        jq . "${cfg_file}" >/dev/null
     fi
     ok "已生成配置文件: ${cfg_file}"
 
@@ -861,10 +1142,12 @@ get_total_bytes() {
 }
 
 now_ts="\$(date +%s)"
-last_ts=0
+last_ts="\${now_ts}"
 if [[ -f "\${STAMP_FILE}" ]]; then
-    last_ts="\$(cat "\${STAMP_FILE}" 2>/dev/null || echo 0)"
-    [[ "\${last_ts}" =~ ^[0-9]+$ ]] || last_ts=0
+    last_ts="\$(cat "\${STAMP_FILE}" 2>/dev/null || echo "\${now_ts}")"
+    [[ "\${last_ts}" =~ ^[0-9]+$ ]] || last_ts="\${now_ts}"
+else
+    echo "\${now_ts}" > "\${STAMP_FILE}"
 fi
 
 active_size="\$(get_size "\${ACTIVE_LOG}")"
@@ -873,7 +1156,6 @@ active_size="\$(get_size "\${ACTIVE_LOG}")"
 if (( active_size > MAX_TOTAL_BYTES )); then
     keep_bytes=\$(( MAX_TOTAL_BYTES / 2 ))
     ts_tag="\$(date +%Y%m%d-%H%M%S)"
-    # 先清空所有旧分片腾出空间
     rm -f "\${LOG_DIR}"/kiro-rs.log.* 2>/dev/null || true
     tail -c "\${keep_bytes}" "\${ACTIVE_LOG}" > "\${LOG_DIR}/kiro-rs.log.\${ts_tag}" 2>/dev/null || true
     : > "\${ACTIVE_LOG}"
@@ -904,6 +1186,11 @@ fi
 EOF
     chmod 755 "${rotate_script}"
 
+    # 初始化上次轮换时间戳，避免刚安装后首次定时器触发就立刻切走启动日志
+    if [[ ! -f "${INSTALL_DIR}/logs/.last_rotate" ]]; then
+        date +%s > "${INSTALL_DIR}/logs/.last_rotate"
+    fi
+
     # 创建轮换 systemd service & timer
     cat > "/etc/systemd/system/${SERVICE_NAME}-logrotate.service" <<EOF
 [Unit]
@@ -913,7 +1200,7 @@ Description=Log rotation and size cap for ${SERVICE_NAME}
 Type=oneshot
 User=${SERVICE_USER}
 Group=${SERVICE_USER}
-ExecStart=${rotate_script}
+ExecStart="${rotate_script}"
 EOF
 
     cat > "/etc/systemd/system/${SERVICE_NAME}-logrotate.timer" <<EOF
@@ -933,7 +1220,80 @@ EOF
     ok "日志轮换配置完成: 保留最近 ${LOG_MAX_AGE_HOURS} 小时 / 总大小上限 ${LOG_MAX_TOTAL_MB} MB (每 5 分钟巡检覆盖)"
 }
 
-# ----------------------------- 7. 创建 systemd 服务与卸载脚本 -----------------
+# ----------------------------- 7. 创建 systemd 服务与运维工具 -----------------
+write_systemd_unit() {
+    local enable_mount_sandbox="$1"
+    local systemd_ver="$2"
+    local service_file="/etc/systemd/system/${SERVICE_NAME}.service"
+
+    local sandbox_lines="NoNewPrivileges=true"
+    if (( enable_mount_sandbox == 1 )); then
+        local real_install_dir="${INSTALL_DIR}"
+        if command -v readlink >/dev/null 2>&1; then
+            real_install_dir="$(readlink -f "${INSTALL_DIR}" 2>/dev/null || printf '%s' "${INSTALL_DIR}")"
+        fi
+        local rw_paths="\"${INSTALL_DIR}\""
+        if [[ "${real_install_dir}" != "${INSTALL_DIR}" ]]; then
+            rw_paths="${rw_paths} \"${real_install_dir}\""
+        fi
+        sandbox_lines="NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=${rw_paths}"
+        if [[ "${INSTALL_DIR}" != /home && "${INSTALL_DIR}" != /home/* && "${INSTALL_DIR}" != /root && "${INSTALL_DIR}" != /root/* && \
+              "${real_install_dir}" != /home && "${real_install_dir}" != /home/* && "${real_install_dir}" != /root && "${real_install_dir}" != /root/* ]]; then
+            sandbox_lines="${sandbox_lines}
+ProtectHome=true"
+        fi
+    fi
+
+    if (( systemd_ver >= 240 )); then
+        cat > "${service_file}" <<EOF
+[Unit]
+Description=Kiro.rs Anthropic-to-Kiro API Proxy Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+WorkingDirectory="${INSTALL_DIR}"
+ExecStart="${INSTALL_DIR}/kiro-rs" -c "${INSTALL_DIR}/config.json" --credentials "${INSTALL_DIR}/credentials.json"
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+${sandbox_lines}
+StandardOutput=append:${INSTALL_DIR}/logs/kiro-rs.log
+StandardError=append:${INSTALL_DIR}/logs/kiro-rs.log
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    else
+        cat > "${service_file}" <<EOF
+[Unit]
+Description=Kiro.rs Anthropic-to-Kiro API Proxy Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+WorkingDirectory="${INSTALL_DIR}"
+ExecStart=/bin/sh -c 'exec "${INSTALL_DIR}/kiro-rs" -c "${INSTALL_DIR}/config.json" --credentials "${INSTALL_DIR}/credentials.json" >> "${INSTALL_DIR}/logs/kiro-rs.log" 2>&1'
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    fi
+}
+
 setup_systemd_service() {
     section "6. 创建并启动 systemd 守护服务"
 
@@ -956,69 +1316,18 @@ setup_systemd_service() {
     chmod 755 "${INSTALL_DIR}/kiro-rs"
     chmod 600 "${INSTALL_DIR}/config.json" "${INSTALL_DIR}/credentials.json"
 
-    # 若安装目录不在 /home 或 /root 下，额外启用 ProtectHome=true 强化隔离
-    local protect_home_line=""
-    if [[ "${INSTALL_DIR}" != /home && "${INSTALL_DIR}" != /home/* && "${INSTALL_DIR}" != /root && "${INSTALL_DIR}" != /root/* ]]; then
-        protect_home_line="ProtectHome=true"
-    fi
-
-    # 检查 systemd 版本，决定是否直接使用 StandardOutput=append: (Debian 10+/Ubuntu 20.04+ 均 >= 241)
+    # 检查 systemd 版本与容器虚拟化环境 (LXC/OpenVZ 等无特权容器不支持挂载命名空间隔离)
     local systemd_ver
-    systemd_ver="$(systemctl --version 2>/dev/null | awk 'NR==1{print $2}' || echo 0)"
+    systemd_ver="$(systemctl --version 2>/dev/null | awk 'NR==1{print $2}' | grep -oE '^[0-9]+' || echo 0)"
     [[ "${systemd_ver}" =~ ^[0-9]+$ ]] || systemd_ver=0
 
-    local service_file="/etc/systemd/system/${SERVICE_NAME}.service"
-    if (( systemd_ver >= 240 )); then
-        cat > "${service_file}" <<EOF
-[Unit]
-Description=Kiro.rs Anthropic-to-Kiro API Proxy Service
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=${SERVICE_USER}
-Group=${SERVICE_USER}
-WorkingDirectory=${INSTALL_DIR}
-ExecStart=${INSTALL_DIR}/kiro-rs -c ${INSTALL_DIR}/config.json --credentials ${INSTALL_DIR}/credentials.json
-Restart=always
-RestartSec=5
-LimitNOFILE=65535
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ReadWritePaths=${INSTALL_DIR}
-${protect_home_line}
-StandardOutput=append:${INSTALL_DIR}/logs/kiro-rs.log
-StandardError=append:${INSTALL_DIR}/logs/kiro-rs.log
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    else
-        # 兼容老版本 systemd (<240)，同样通过 >> 实现 O_APPEND 写入
-        cat > "${service_file}" <<EOF
-[Unit]
-Description=Kiro.rs Anthropic-to-Kiro API Proxy Service
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=${SERVICE_USER}
-Group=${SERVICE_USER}
-WorkingDirectory=${INSTALL_DIR}
-ExecStart=/bin/sh -c 'exec "${INSTALL_DIR}/kiro-rs" -c "${INSTALL_DIR}/config.json" --credentials "${INSTALL_DIR}/credentials.json" >> "${INSTALL_DIR}/logs/kiro-rs.log" 2>&1'
-Restart=always
-RestartSec=5
-LimitNOFILE=65535
-NoNewPrivileges=true
-PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
-EOF
+    local use_mount_sandbox=1
+    if command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --container >/dev/null 2>&1; then
+        use_mount_sandbox=0
+        info "检测到容器虚拟化环境 ($(systemd-detect-virt --container 2>/dev/null || echo container))，已自动跳过挂载命名空间限制以防 226/NAMESPACE 错误。"
     fi
+
+    write_systemd_unit "${use_mount_sandbox}" "${systemd_ver}"
 
     # 生成全局便捷运维命令 /usr/local/bin/kiro-ctl
     cat > "/usr/local/bin/kiro-ctl" <<EOF
@@ -1030,6 +1339,13 @@ SERVICE_NAME="${SERVICE_NAME}"
 SERVICE_USER="${SERVICE_USER}"
 CFG_FILE="\${INSTALL_DIR}/config.json"
 LOG_FILE="\${INSTALL_DIR}/logs/kiro-rs.log"
+
+trim_ws() {
+    local s="\${1:-}"
+    s="\${s#"\${s%%[![:space:]]*}"}"
+    s="\${s%"\${s##*[![:space:]]}"}"
+    printf '%s' "\${s}"
+}
 
 cmd="\${1:-help}"
 case "\${cmd}" in
@@ -1058,30 +1374,65 @@ case "\${cmd}" in
         echo "=== 日志轮换定时器 ==="
         systemctl list-timers "\${SERVICE_NAME}-logrotate.timer" --no-pager || true
         ;;
-    start|stop|restart)
+    stop)
+        systemctl stop "\${SERVICE_NAME}.service"
+        if ! systemctl is-active --quiet "\${SERVICE_NAME}.service"; then
+            echo "[OK] \${SERVICE_NAME} 已停止"
+        else
+            echo "[WARN] \${SERVICE_NAME} 仍处于运行状态" >&2
+            exit 1
+        fi
+        ;;
+    start|restart)
         systemctl "\${cmd}" "\${SERVICE_NAME}.service"
-        systemctl is-active "\${SERVICE_NAME}.service" && echo "[OK] \${SERVICE_NAME} -> \${cmd} 完成"
+        sleep 1
+        if systemctl is-active --quiet "\${SERVICE_NAME}.service"; then
+            echo "[OK] \${SERVICE_NAME} -> \${cmd} 完成"
+        else
+            echo "[FAIL] \${SERVICE_NAME} 未能正常启动，请执行 kiro-ctl logs 查看原因" >&2
+            exit 1
+        fi
         ;;
     logs)
         tail -n 100 -f "\${LOG_FILE}"
         ;;
     rotate)
-        su -s /bin/bash "\${SERVICE_USER}" -c "\${INSTALL_DIR}/scripts/rotate-logs.sh"
+        su -s /bin/bash "\${SERVICE_USER}" -c "\"\${INSTALL_DIR}/scripts/rotate-logs.sh\""
         echo "[OK] 已手动执行日志轮换，当前日志目录:"
         ls -lh "\${INSTALL_DIR}/logs"/kiro-rs.log* 2>/dev/null || true
         ;;
     proxy-test)
-        p_url="\$(grep -oE '"proxyUrl"[[:space:]]*:[[:space:]]*"[^"]+"' "\${CFG_FILE}" 2>/dev/null | sed -E 's/.*"([^"]+)"/\1/' | awk -F',' '{print \$1}' | xargs || true)"
+        p_url=""
+        p_user=""
+        p_pass=""
+        if command -v jq >/dev/null 2>&1; then
+            p_url="\$(jq -r '.proxyUrl // empty' "\${CFG_FILE}" 2>/dev/null || true)"
+            p_user="\$(jq -r '.proxyUsername // empty' "\${CFG_FILE}" 2>/dev/null || true)"
+            p_pass="\$(jq -r '.proxyPassword // empty' "\${CFG_FILE}" 2>/dev/null || true)"
+        elif command -v python3 >/dev/null 2>&1; then
+            eval "\$(python3 -c '
+import json, shlex, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    d = json.load(f)
+print("p_url=" + shlex.quote(str(d.get("proxyUrl") or "")))
+print("p_user=" + shlex.quote(str(d.get("proxyUsername") or "")))
+print("p_pass=" + shlex.quote(str(d.get("proxyPassword") or "")))
+' "\${CFG_FILE}" 2>/dev/null || true)"
+        else
+            p_url="\$(grep -oE '"proxyUrl"[[:space:]]*:[[:space:]]*"[^"]+"' "\${CFG_FILE}" 2>/dev/null | sed -E 's/.*"([^"]+)"/\1/' || true)"
+            p_user="\$(grep -oE '"proxyUsername"[[:space:]]*:[[:space:]]*"[^"]+"' "\${CFG_FILE}" 2>/dev/null | sed -E 's/.*"([^"]+)"/\1/' || true)"
+            p_pass="\$(grep -oE '"proxyPassword"[[:space:]]*:[[:space:]]*"[^"]+"' "\${CFG_FILE}" 2>/dev/null | sed -E 's/.*"([^"]+)"/\1/' || true)"
+        fi
+        p_url="\$(trim_ws "\${p_url%%,*}")"
         if [[ -z "\${p_url}" ]]; then
             echo "当前 config.json 未配置全局 proxyUrl (本机直连)。"
             exit 0
         fi
-        p_user="\$(grep -oE '"proxyUsername"[[:space:]]*:[[:space:]]*"[^"]+"' "\${CFG_FILE}" 2>/dev/null | sed -E 's/.*"([^"]+)"/\1/' || true)"
-        p_pass="\$(grep -oE '"proxyPassword"[[:space:]]*:[[:space:]]*"[^"]+"' "\${CFG_FILE}" 2>/dev/null | sed -E 's/.*"([^"]+)"/\1/' || true)"
         c_args=(--silent --show-error --connect-timeout 8 --max-time 12 -x "\${p_url}")
         [[ -n "\${p_user}" ]] && c_args+=(--proxy-user "\${p_user}:\${p_pass}")
         echo "测试全局代理: \${p_url}"
         ip="\$(curl "\${c_args[@]}" https://api.ipify.org 2>/dev/null || curl "\${c_args[@]}" https://ifconfig.me/ip 2>/dev/null || true)"
+        ip="\$(trim_ws "\${ip}")"
         if [[ -n "\${ip}" ]]; then
             echo "[OK] 代理正常，当前出口 IP: \${ip}"
         else
@@ -1095,7 +1446,9 @@ case "\${cmd}" in
         "\${editor}" "\${CFG_FILE}"
         chown "\${SERVICE_USER}:\${SERVICE_USER}" "\${CFG_FILE}"
         chmod 600 "\${CFG_FILE}"
-        if command -v python3 >/dev/null 2>&1; then
+        if command -v jq >/dev/null 2>&1; then
+            jq empty "\${CFG_FILE}" && echo "[OK] JSON 语法校验通过，请执行 kiro-ctl restart 使修改生效。"
+        elif command -v python3 >/dev/null 2>&1; then
             python3 -m json.tool "\${CFG_FILE}" >/dev/null && echo "[OK] JSON 语法校验通过，请执行 kiro-ctl restart 使修改生效。"
         fi
         ;;
@@ -1133,7 +1486,7 @@ systemctl daemon-reload
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
     echo "提示: 如之前使用 UFW 放行过端口，可执行: sudo ufw delete allow ${LISTEN_PORT}/tcp"
 fi
-echo "systemd 服务与 kiro-ctl 已移除。如需彻底删除程序与配置，请手动执行: sudo rm -rf ${INSTALL_DIR}"
+echo "systemd 服务与 kiro-ctl 已移除。如需彻底删除程序与配置，请手动执行: sudo rm -rf \"${INSTALL_DIR}\""
 EOF
     chmod 755 "${INSTALL_DIR}/uninstall.sh"
 
@@ -1155,15 +1508,26 @@ EOF
 
     systemctl daemon-reload
     systemctl enable "${SERVICE_NAME}-logrotate.timer" "${SERVICE_NAME}.service"
-    systemctl restart "${SERVICE_NAME}-logrotate.timer" "${SERVICE_NAME}.service"
+    systemctl restart "${SERVICE_NAME}-logrotate.timer" "${SERVICE_NAME}.service" || true
 
     sleep 2
+    # 若因未识别出的受限虚拟化环境导致 226/NAMESPACE 失败，自动回退去除挂载命名空间限制并重启
+    if ! systemctl is-active --quiet "${SERVICE_NAME}.service" && (( use_mount_sandbox == 1 )); then
+        if journalctl -u "${SERVICE_NAME}.service" -n 15 --no-pager 2>/dev/null | grep -qiE 'NAMESPACE|226'; then
+            warn "检测到当前内核限制 systemd 挂载命名空间 (226/NAMESPACE)，正在自动切换兼容模式重启..."
+            write_systemd_unit 0 "${systemd_ver}"
+            systemctl daemon-reload
+            systemctl restart "${SERVICE_NAME}.service" || true
+            sleep 2
+        fi
+    fi
+
     if systemctl is-active --quiet "${SERVICE_NAME}.service"; then
         ok "服务 ${SERVICE_NAME} 已启动并正常运行！"
     else
         err "服务 ${SERVICE_NAME} 启动失败，最近日志如下:"
         tail -n 30 "${INSTALL_DIR}/logs/kiro-rs.log" 2>/dev/null || true
-        journalctl -u "${SERVICE_NAME}" -n 20 --no-pager 2>/dev/null || true
+        journalctl -u "${SERVICE_NAME}.service" -n 20 --no-pager 2>/dev/null || true
         exit 1
     fi
 }
