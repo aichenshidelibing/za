@@ -755,14 +755,21 @@ test_proxy_egress() {
 collect_configuration() {
     section "2. 基础路径与网络配置"
 
-    # 安装目录
-    prompt_read "安装目录" "/opt/kiro-rs" INSTALL_DIR
-    INSTALL_DIR="$(trim_ws "${INSTALL_DIR}")"
-    INSTALL_DIR="${INSTALL_DIR%/}"
-    if [[ -z "${INSTALL_DIR}" || "${INSTALL_DIR}" == "/" ]]; then
-        warn "安装目录不能为根目录，已重置为 /opt/kiro-rs"
-        INSTALL_DIR="/opt/kiro-rs"
-    fi
+    # 安装目录 (必须是不含空格的绝对路径，符合 systemd 规范)
+    while true; do
+        prompt_read "安装目录" "/opt/kiro-rs" INSTALL_DIR
+        INSTALL_DIR="$(trim_ws "${INSTALL_DIR}")"
+        INSTALL_DIR="${INSTALL_DIR%/}"
+        if [[ -z "${INSTALL_DIR}" || "${INSTALL_DIR}" == "/" ]]; then
+            warn "安装目录不能为根目录，请重新输入 (如 /opt/kiro-rs)。"
+            continue
+        fi
+        if [[ "${INSTALL_DIR}" != /* || "${INSTALL_DIR}" == *[[:space:]\"\']* ]]; then
+            warn "安装目录必须是以 / 开头且不含空格或引号的绝对路径。"
+            continue
+        fi
+        break
+    done
 
     # 监听地址
     echo ""
@@ -1200,7 +1207,7 @@ Description=Log rotation and size cap for ${SERVICE_NAME}
 Type=oneshot
 User=${SERVICE_USER}
 Group=${SERVICE_USER}
-ExecStart="${rotate_script}"
+ExecStart=${rotate_script}
 EOF
 
     cat > "/etc/systemd/system/${SERVICE_NAME}-logrotate.timer" <<EOF
@@ -1232,9 +1239,9 @@ write_systemd_unit() {
         if command -v readlink >/dev/null 2>&1; then
             real_install_dir="$(readlink -f "${INSTALL_DIR}" 2>/dev/null || printf '%s' "${INSTALL_DIR}")"
         fi
-        local rw_paths="\"${INSTALL_DIR}\""
+        local rw_paths="${INSTALL_DIR}"
         if [[ "${real_install_dir}" != "${INSTALL_DIR}" ]]; then
-            rw_paths="${rw_paths} \"${real_install_dir}\""
+            rw_paths="${rw_paths} ${real_install_dir}"
         fi
         sandbox_lines="NoNewPrivileges=true
 PrivateTmp=true
@@ -1258,8 +1265,8 @@ Wants=network-online.target
 Type=simple
 User=${SERVICE_USER}
 Group=${SERVICE_USER}
-WorkingDirectory="${INSTALL_DIR}"
-ExecStart="${INSTALL_DIR}/kiro-rs" -c "${INSTALL_DIR}/config.json" --credentials "${INSTALL_DIR}/credentials.json"
+WorkingDirectory=${INSTALL_DIR}
+ExecStart=${INSTALL_DIR}/kiro-rs -c ${INSTALL_DIR}/config.json --credentials ${INSTALL_DIR}/credentials.json
 Restart=always
 RestartSec=5
 LimitNOFILE=65535
@@ -1281,7 +1288,7 @@ Wants=network-online.target
 Type=simple
 User=${SERVICE_USER}
 Group=${SERVICE_USER}
-WorkingDirectory="${INSTALL_DIR}"
+WorkingDirectory=${INSTALL_DIR}
 ExecStart=/bin/sh -c 'exec "${INSTALL_DIR}/kiro-rs" -c "${INSTALL_DIR}/config.json" --credentials "${INSTALL_DIR}/credentials.json" >> "${INSTALL_DIR}/logs/kiro-rs.log" 2>&1'
 Restart=always
 RestartSec=5
