@@ -41,9 +41,9 @@ curl -fsSL https://raw.githubusercontent.com/aichenshidelibing/za/main/grok2api-
 上游配置与编排中默认关闭的可选高级功能，均可在 `grok2api addons` 中一键切换：
 
 1. **出口质量守卫 (`qualityGuard` + `quality-guard` Compose Profile)**
-   - 自动下载 `tools/egress-quality-guard/{Dockerfile,quality_guard.py}` 构建上下文；
-   - 自动开启 `config.yaml` 中的 `qualityGuard.enabled: true`（旧版配置文件缺失该段落时自动补齐）；
-   - 先平滑重启主容器生成内部探测凭证 `bootstrap.json`，再构建并拉起 `grok2api-egress-quality-guard`，后台即可实时显示状态，并通过 `.env` 的 `COMPOSE_PROFILES` 持久化。
+   - 自动下载 `tools/egress-quality-guard/{Dockerfile,quality_guard.py,session_rotator.py}` 构建上下文；
+   - 自动开启 `config.yaml` 中的 `qualityGuard.enabled: true`（旧版配置文件缺失该段落时自动补齐），支持交互调整 `mode` 与 `minimumHealthyNodes`（**1～2 个外部出口代理建议设为 `1`**，3 个及以上保持 `3`）；
+   - 先重建主容器加载新配置与 `/healthz` 健康检查并生成内部探测凭证 `bootstrap.json`，再构建并拉起 `grok2api-egress-quality-guard`，后台即可实时显示状态，并通过 `.env` 的 `COMPOSE_PROFILES` 持久化。
 2. **思考模型防降智/丢推理自动换号重试 (`qualityGuard.requestRetry`)**
    - 当 `grok-4.6` 等推理模型出现流式缺失 `reasoning` 或严重降速时自动拦截并换号重试，可选开启首击自动停用问题号（`autoDisable`）。
 3. **Cloudflare WARP 容器落地代理 (`warp` Compose Profile)**
@@ -54,6 +54,12 @@ curl -fsSL https://raw.githubusercontent.com/aichenshidelibing/za/main/grok2api-
    - 支持在默认单机内存（`memory`）与外部 `Redis` 之间一键切换。
 6. **Swagger 在线接口文档开关 (`server.swaggerEnabled`)**
    - 按需开启或关闭 `/swagger` 调试页面。
+7. **外部 PostgreSQL 数据库 (`GROK2API_DATABASE_URL`)**
+   - 支持在单机 SQLite 与外部 PostgreSQL 之间增量切换（自动拦截旧版 `+asyncpg` 格式）。
+8. **HTTPS 反代登录 Cookie 保护 (`auth.secureCookies`)**
+   - HTTP + IP 直连保持 `false`，套用 HTTPS 域名反代后一键切为 `true`。
+
+> **使用出口代理的注意事项**：`egress-quality-guard` 容器通过 Docker 内网访问 `http://grok2api:8000`，上游请求由 `grok2api` 走你在 Web 后台配置的出口代理发出，无需也不应给容器注入全局 `HTTP_PROXY` 环境变量；如果你只在后台配了 **1～2 个**出口代理，开启 `qualityGuard` 时将 `minimumHealthyNodes` 设为 **`1`** 并保持 `failClosed: false` 即可。
 
 ---
 

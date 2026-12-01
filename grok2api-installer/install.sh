@@ -47,6 +47,7 @@ COMPOSE_RAW_URL="https://raw.githubusercontent.com/chenyme/grok2api/main/docker-
 CONFIG_EXAMPLE_RAW_URL="https://raw.githubusercontent.com/chenyme/grok2api/main/config.example.yaml"
 QG_DOCKERFILE_RAW_URL="https://raw.githubusercontent.com/chenyme/grok2api/main/tools/egress-quality-guard/Dockerfile"
 QG_SCRIPT_RAW_URL="https://raw.githubusercontent.com/chenyme/grok2api/main/tools/egress-quality-guard/quality_guard.py"
+QG_ROTATOR_RAW_URL="https://raw.githubusercontent.com/chenyme/grok2api/main/tools/egress-quality-guard/session_rotator.py"
 
 META_CONF="/etc/grok2api-installer.conf"
 CLI_BIN="/usr/local/bin/grok2api"
@@ -431,6 +432,12 @@ services:
       - "${GROK2API_CONFIG:-./config.yaml}:/run/grok2api/config.yaml:ro"
       - grok2api-data:/app/data
       - quality_guard_state:/var/lib/grok2api-quality-guard
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8000/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
     restart: unless-stopped
     init: true
     stop_grace_period: 30s
@@ -1048,6 +1055,11 @@ ensure_quality_guard_build_files() {
         return 1
     fi
     chmod 0755 "${qg_dir}/quality_guard.py"
+
+    # 可选同步 session_rotator.py (若上游 Dockerfile 或脚本依赖它时直接就绪)
+    if fetch_or_fallback "${QG_ROTATOR_RAW_URL}" "${qg_dir}/session_rotator.py" "" 2>/dev/null; then
+        chmod 0755 "${qg_dir}/session_rotator.py"
+    fi
     ok "Quality Guard 构建上下文已就绪 (${qg_dir})"
 }
 
@@ -1192,6 +1204,21 @@ register_cli() {
     fi
 }
 
+sync_cli_if_from_local_file() {
+    local src_path="${BASH_SOURCE[0]:-}"
+    if [[ -n "${src_path}" && -f "${src_path}" ]]; then
+        local real_src real_dst
+        real_src="$(readlink -f "${src_path}" 2>/dev/null || echo "${src_path}")"
+        real_dst="$(readlink -f "${CLI_BIN}" 2>/dev/null || echo "${CLI_BIN}")"
+        if [[ "${real_src}" != "${real_dst}" ]]; then
+            cp -f "${src_path}" "${CLI_BIN}"
+            sed -i 's/\r$//' "${CLI_BIN}"
+            chmod 0755 "${CLI_BIN}"
+            ok "已自动同步最新管理脚本至全局命令: ${CLI_BIN}"
+        fi
+    fi
+}
+
 cmd_self_update() {
     require_root
     load_meta
@@ -1201,7 +1228,12 @@ cmd_self_update() {
     local new_bin="${TMP_DIR}/grok2api.new"
 
     if curl -fsSL --connect-timeout 8 --max-time 25 "${dl_url}" -o "${new_bin}" && [[ -s "${new_bin}" ]]; then
-        tr -d '\r' < "${new_bin}" > "${CLI_BIN}"
+        sed -i 's/\r$//' "${new_bin}"
+        if ! bash -n "${new_bin}" 2>/dev/null; then
+            err "下载的新脚本未通过 bash -n 语法校验 (可能被加速代理返回了异常页面)，已放弃覆盖。"
+            return 1
+        fi
+        cp -f "${new_bin}" "${CLI_BIN}"
         chmod 0755 "${CLI_BIN}"
         ok "全局命令 ${CLI_BIN} 已更新至最新版本！"
     else
@@ -1214,6 +1246,7 @@ cmd_self_update() {
 enable_quality_guard_action() {
     local ask_retry="${1:-1}"
     ensure_installed
+    sync_cli_if_from_local_file
 
     local cfg_file="${INSTALL_DIR}/config.yaml"
     local env_file="${INSTALL_DIR}/.env"
@@ -1228,8 +1261,25 @@ enable_quality_guard_action() {
     update_single_yaml_scalar "${cfg_file}" "qualityGuard" "enabled" "true"
 
     if [[ "${ask_retry}" == "1" ]]; then
-        local cur_rr
+        local cur_mode cur_min_nodes cur_rr
+        cur_mode="$(extract_yaml_field "${cfg_file}" "qualityGuard" "mode")"
+        cur_min_nodes="$(extract_yaml_field "${cfg_file}" "qualityGuard" "minimumHealthyNodes")"
         cur_rr="$(extract_yaml_sub_field "${cfg_file}" "qualityGuard" "requestRetry" "enabled")"
+
+        echo -e "\n${YELLOW}[出口代理提示]${NC} qualityGuard 容器通过 Docker 内网访问 http://grok2api:8000，无需额外给容器配代理。"
+        echo -e "  如果你只在后台配置了 ${BOLD}1~2 个出口代理节点${NC}，建议把 minimumHealthyNodes 设为 ${CYAN}1${NC}（官方默认 3），"
+        echo -e "  并保持 failClosed: false，避免节点数低于保护下限时拒绝触发隔离或误熔断。"
+
+        local qg_mode="" qg_min_nodes=""
+        prompt_read "Quality Guard 探测模式 (hybrid=被动+主动推荐 / passive / active)" "${cur_mode:-hybrid}" qg_mode
+        prompt_read "最低健康节点保护数 minimumHealthyNodes (1-2个代理建议填 1，3个及以上填 3)" "${cur_min_nodes:-1}" qg_min_nodes
+        if [[ "${qg_min_nodes}" =~ ^[0-9]+$ ]] && (( qg_min_nodes >= 1 )); then
+            update_single_yaml_scalar "${cfg_file}" "qualityGuard" "minimumHealthyNodes" "${qg_min_nodes}"
+        fi
+        if [[ -n "${qg_mode}" ]]; then
+            update_single_yaml_scalar "${cfg_file}" "qualityGuard" "mode" "${qg_mode}"
+        fi
+
         if prompt_yn "是否同步开启思考模型防降智/丢推理自动换号重试 (qualityGuard.requestRetry)？" "$( [[ "${cur_rr}" == "true" ]] && echo "Y" || echo "Y" )"; then
             update_nested_yaml_scalar "${cfg_file}" "qualityGuard" "requestRetry" "enabled" "true"
             if prompt_yn "是否在首次确认丢推理/严重降速时立即自动停用问题账号 (autoDisable)？" "N"; then
@@ -1243,16 +1293,25 @@ enable_quality_guard_action() {
     next_profiles="$(csv_add_item "${cur_profiles}" "quality-guard")"
     update_env_profiles "${env_file}" "${next_profiles}"
 
-    info "正在重启主程序以生成内部探测凭证 (bootstrap.json)，并构建启动 egress-quality-guard Sidecar..."
-    if docker inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
-        compose_cmd restart "${CONTAINER_NAME}" || true
-    fi
-    compose_cmd up -d --build
-
     local port
     port="$(extract_env_field "${env_file}" "GROK2API_PORT")"
+
+    info "正在重建/重启主程序以加载新配置并生成内部探测凭证 (bootstrap.json)..."
+    compose_cmd up -d --force-recreate "${CONTAINER_NAME}"
     wait_for_healthy "${port:-8000}"
-    ok "Quality Guard 已成功开启并运行！现在刷新管理后台即可看到实时探测状态。"
+
+    info "正在构建并启动 egress-quality-guard Sidecar 容器..."
+    compose_cmd up -d --build egress-quality-guard
+    sleep 2
+
+    local qg_state
+    qg_state="$(docker inspect -f '{{.State.Status}}' "${QG_CONTAINER_NAME}" 2>/dev/null || echo "unknown")"
+    if [[ "${qg_state}" == "running" ]]; then
+        ok "Quality Guard 已成功开启并运行中！现在刷新管理后台即可看到实时探测状态。"
+    else
+        warn "egress-quality-guard 当前状态: ${qg_state}，最近 25 行日志如下："
+        compose_cmd logs --tail=25 egress-quality-guard || true
+    fi
 }
 
 disable_quality_guard_action() {
@@ -1281,6 +1340,7 @@ disable_quality_guard_action() {
 cmd_addons() {
     require_root
     ensure_installed
+    sync_cli_if_from_local_file
 
     while true; do
         local cfg_file="${INSTALL_DIR}/config.yaml"
@@ -1288,18 +1348,23 @@ cmd_addons() {
         ensure_quality_guard_section_in_yaml "${cfg_file}"
         ensure_runtime_store_section_in_yaml "${cfg_file}"
 
-        local profiles qg_cfg rr_cfg rr_auto tp_val rs_driver sw_val
+        local profiles qg_cfg qg_running rr_cfg rr_auto tp_val rs_driver sw_val db_url sec_val
         profiles="$(extract_env_field "${env_file}" "COMPOSE_PROFILES")"
         qg_cfg="$(extract_yaml_field "${cfg_file}" "qualityGuard" "enabled")"
+        qg_running="$(docker inspect -f '{{.State.Running}}' "${QG_CONTAINER_NAME}" 2>/dev/null || echo "false")"
         rr_cfg="$(extract_yaml_sub_field "${cfg_file}" "qualityGuard" "requestRetry" "enabled")"
         rr_auto="$(extract_yaml_sub_field "${cfg_file}" "qualityGuard" "requestRetry" "autoDisable")"
         tp_val="$(extract_yaml_field "${cfg_file}" "server" "trustedProxies")"
         rs_driver="$(extract_yaml_field "${cfg_file}" "runtimeStore" "driver")"
         sw_val="$(extract_yaml_field "${cfg_file}" "server" "swaggerEnabled")"
+        db_url="$(extract_env_field "${env_file}" "GROK2API_DATABASE_URL")"
+        sec_val="$(extract_yaml_field "${cfg_file}" "auth" "secureCookies")"
 
         local qg_badge="${YELLOW}未启用${NC}"
-        if [[ "${qg_cfg}" == "true" ]] && csv_has_item "${profiles}" "quality-guard"; then
-            qg_badge="${GREEN}已开启 (Sidecar 生效中)${NC}"
+        if [[ "${qg_cfg}" == "true" && "${qg_running}" == "true" ]]; then
+            qg_badge="${GREEN}已开启 (Sidecar 运行中)${NC}"
+        elif [[ "${qg_cfg}" == "true" ]] && csv_has_item "${profiles}" "quality-guard"; then
+            qg_badge="${YELLOW}已配置但 Sidecar 未运行 (可重新拉起)${NC}"
         elif [[ "${qg_cfg}" == "true" ]]; then
             qg_badge="${YELLOW}仅 YAML 开启，Sidecar 未启动${NC}"
         fi
@@ -1314,18 +1379,25 @@ cmd_addons() {
             warp_badge="${GREEN}已开启 (socks5://warp:1080)${NC}"
         fi
 
-        section "扩展组件与未默认启用功能管理 (在基础版上增量开关)"
+        local pg_badge="${YELLOW}未启用 (当前 SQLite)${NC}"
+        if [[ -n "${db_url}" ]]; then
+            pg_badge="${GREEN}已开启 (PostgreSQL)${NC}"
+        fi
+
+        section "扩展组件与未默认启用功能巡检 (在基础版上增量开关)"
         echo -e "  ${CYAN}1)${NC} 出口质量守卫 (qualityGuard + quality-guard 容器)  [${qg_badge}]"
         echo -e "  ${CYAN}2)${NC} 思考模型防降智/丢推理自动重试 (requestRetry)      [${rr_badge}]"
         echo -e "  ${CYAN}3)${NC} Cloudflare WARP 容器落地代理 (warp profile)       [${warp_badge}]"
         echo -e "  ${CYAN}4)${NC} 反向代理真实 IP 透传 (server.trustedProxies)      [当前: ${CYAN}${tp_val:-[]}${NC}]"
         echo -e "  ${CYAN}5)${NC} 运行时存储驱动切换 (runtimeStore: memory/redis)   [当前: ${CYAN}${rs_driver:-memory}${NC}]"
         echo -e "  ${CYAN}6)${NC} Swagger 在线调试文档开关 (server.swaggerEnabled)  [当前: ${CYAN}${sw_val:-false}${NC}]"
+        echo -e "  ${CYAN}7)${NC} 外部 PostgreSQL 数据库 (GROK2API_DATABASE_URL)    [${pg_badge}]"
+        echo -e "  ${CYAN}8)${NC} HTTPS 反代登录 Cookie 保护 (auth.secureCookies)   [当前: ${CYAN}${sec_val:-false}${NC}]"
         echo -e "  ${CYAN}0)${NC} 返回上级菜单"
         echo -e "${CYAN}${BOLD}============================================================${NC}"
 
         local pick=""
-        prompt_read "请选择要开启/调整的功能项 [0-6]" "0" pick
+        prompt_read "请选择要开启/调整的功能项 [0-8]" "0" pick
         case "${pick}" in
             1)
                 if [[ "${qg_cfg}" == "true" ]] && csv_has_item "${profiles}" "quality-guard"; then
@@ -1414,6 +1486,40 @@ cmd_addons() {
                 update_single_yaml_scalar "${cfg_file}" "server" "swaggerEnabled" "${next_sw}"
                 cmd_restart
                 ok "server.swaggerEnabled 已切换为 ${next_sw}"
+                ;;
+            7)
+                local cur_port cur_img cur_tz
+                cur_port="$(extract_env_field "${env_file}" "GROK2API_PORT")"
+                cur_img="$(extract_env_field "${env_file}" "GROK2API_IMAGE")"
+                cur_tz="$(extract_env_field "${env_file}" "TZ")"
+                if [[ -n "${db_url}" ]]; then
+                    if prompt_yn "当前已启用外部 PostgreSQL，是否切回单机内置 SQLite？" "N"; then
+                        write_env_file "${env_file}" "${cur_port:-8000}" "${cur_img:-${DEFAULT_IMAGE}}" "${cur_tz:-Asia/Shanghai}" "" "${profiles}"
+                        compose_cmd up -d
+                        wait_for_healthy "${cur_port:-8000}"
+                        ok "已切回 SQLite 单机模式"
+                    fi
+                else
+                    local new_dsn=""
+                    while true; do
+                        prompt_read "请输入 PostgreSQL 连接串 (postgres://user:pass@host:5432/db?sslmode=disable，留空取消)" "" new_dsn
+                        [[ -z "${new_dsn}" ]] && break
+                        if validate_postgres_dsn "${new_dsn}"; then
+                            write_env_file "${env_file}" "${cur_port:-8000}" "${cur_img:-${DEFAULT_IMAGE}}" "${cur_tz:-Asia/Shanghai}" "${new_dsn}" "${profiles}"
+                            compose_cmd up -d
+                            wait_for_healthy "${cur_port:-8000}"
+                            ok "外部 PostgreSQL 已启用"
+                            break
+                        fi
+                    done
+                fi
+                ;;
+            8)
+                local next_sec="true"
+                [[ "${sec_val}" == "true" ]] && next_sec="false"
+                update_single_yaml_scalar "${cfg_file}" "auth" "secureCookies" "${next_sec}"
+                cmd_restart
+                ok "auth.secureCookies 已切换为 ${next_sec}"
                 ;;
             0|"")
                 return 0
@@ -1967,6 +2073,7 @@ cmd_uninstall() {
 # ----------------------------- 交互式主菜单 -----------------------------------
 show_panel() {
     require_root
+    sync_cli_if_from_local_file
     while true; do
         load_meta
         echo -e "\n${CYAN}${BOLD}============================================================${NC}"
@@ -2086,11 +2193,11 @@ main() {
             ;;
         install)   run_install_wizard ;;
         addons|addon|extras) cmd_addons ;;
-        enable-quality-guard)
+        enable-quality-guard|enable-qg)
             require_root
             enable_quality_guard_action "1"
             ;;
-        disable-quality-guard)
+        disable-quality-guard|disable-qg)
             require_root
             disable_quality_guard_action
             ;;
