@@ -1,8 +1,8 @@
-# grok2api Linux 一键安装与运维脚本
+# grok2api Linux 一键安装与运维脚本 (v2 基础版 + 增量扩展组件)
 
 面向主流 Linux 发行版（Debian / Ubuntu / CentOS / Rocky / AlmaLinux / Alpine 等，`amd64` / `arm64`）的 [`chenyme/grok2api`](https://github.com/chenyme/grok2api)（Go + React 架构）交互式一键部署与日常运维脚本。
 
-## 一键安装命令
+## 一、全新服务器一键安装
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/aichenshidelibing/za/main/grok2api-installer/install.sh -o install.sh
@@ -10,40 +10,66 @@ chmod +x install.sh
 sudo bash install.sh
 ```
 
-> 若本身已是 `root` 用户登录，直接运行 `bash install.sh` 即可；也支持静默无人值守安装：
+> 若本身已是 `root` 用户登录，直接运行 `bash install.sh` 即可；也支持静默无人值守安装（默认自动开启 `qualityGuard`）：
 > ```bash
 > sudo NON_INTERACTIVE=1 PORT=8000 bash install.sh install
 > ```
 
-## 核心特性
+---
 
-- **零仓库克隆轻量部署**：无需安装 `git` 拉取完整前后端源码，自动获取官方最新 `docker-compose.yml` 与 `config.example.yaml`（网络受阻时自动回退脚本内置标准模板）。
-- **国内外双网络模式**：
-  - 海外服务器默认直连 GitHub / GHCR；
-  - 中国大陆服务器可选阿里云源自动安装 Docker，并支持自定义 GitHub Raw 加速前缀与 GHCR 镜像加速地址。
-- **环境与依赖自动就绪**：自动校验架构（`x86_64` / `aarch64`），缺失 `curl`、`openssl`、`tar` 或 `Docker` + `Docker Compose v2` 时自动补装并设为开机自启。
-- **安全密钥自动生成与幂等防呆**：
-  - 自动生成 `secrets.jwtSecret`（Hex 32B）与 `secrets.credentialEncryptionKey`（Base64 32B）；
-  - 首次安装支持自定义初始管理员密码或直接回车生成 16 位随机强密码；
-  - **重复运行或升级时自动提取并保留已有加密密钥**，并在修改前自动生成带时间戳的 `.bak` 备份，防止已保存的 Grok 账号凭据无法解密。
-- **容器最小权限适配**：针对官方镜像内非 root 运行用户（`grok2api`, UID/GID `10001`），将宿主机 `config.yaml` 设为 `0:10001` + `0640`、`.env` 设为 `0600`，兼顾容器只读挂载与宿主机密钥隔离。
-- **数据库与反代细节防坑**：
-  - 支持默认单机 **SQLite**（Docker 命名卷持久化）与外部 **PostgreSQL**（自动校验 `postgres://` / `postgresql://`，拦截旧版 Python 遗留的 `+asyncpg` 格式）；
-  - 引导设置 `auth.secureCookies`（HTTP + IP 直连默认关闭 `false`，防止浏览器因 `Secure` 标记丢弃后台登录态）。
-- **健康自检与防火墙联动**：容器启动后自动轮询 HTTP 状态码探活（失败自动打印最近 40 行容器日志），检测到 `UFW` / `firewalld` 开启时支持一键放行监听端口。
+## 二、已在运行基础版的服务器：免重装一键升级并开启 `Quality Guard`
 
-## 日常运维命令 (`grok2api`)
+如果服务器上已经装好了基础版，**无需重装**，直接执行下面一行命令即可热更新管理脚本，并自动补齐配置与 Sidecar 开启后台实时出口质量状态：
 
-安装完成后会自动注册全局管理命令 `/usr/local/bin/grok2api`。在任意目录直接输入 `sudo grok2api`（root 用户直接输入 `grok2api`）即可打开交互式管理面板，也支持子命令直接调用：
+```bash
+curl -fsSL https://raw.githubusercontent.com/aichenshidelibing/za/main/grok2api-installer/install.sh -o /usr/local/bin/grok2api && chmod +x /usr/local/bin/grok2api && sudo grok2api enable-quality-guard
+```
+
+或者更新脚本后运行 `sudo grok2api addons` 打开扩展组件面板逐项按需开关。
+
+---
+
+## 三、核心特性与扩展组件 (`grok2api addons`)
+
+### 基础安装保障
+- **零仓库克隆轻量部署**：无需安装 `git` 拉取整套前后端源码，自动同步官方最新 `docker-compose.yml` 与 `config.example.yaml`（网络受阻时回退内置完整标准模板）。
+- **国内外双网络模式**：支持阿里云源安装 Docker，支持自定义 GitHub Raw 加速前缀与 GHCR 镜像加速地址。
+- **密钥幂等保护**：自动生成 `jwtSecret` 与 `credentialEncryptionKey`，重跑或升级时**自动提取并保留原密钥**（同时生成 `.bak` 备份），绝不破坏已导入的加密账号凭据。
+- **最小权限挂载**：针对容器内非 root 用户（`UID/GID 10001`），将 `config.yaml` 设为 `0:10001` + `0640`、`.env` 设为 `0600`。
+
+### 增量扩展组件（在基础版之上按需一键开启/关闭）
+上游配置与编排中默认关闭的可选高级功能，均可在 `grok2api addons` 中一键切换：
+
+1. **出口质量守卫 (`qualityGuard` + `quality-guard` Compose Profile)**
+   - 自动下载 `tools/egress-quality-guard/{Dockerfile,quality_guard.py}` 构建上下文；
+   - 自动开启 `config.yaml` 中的 `qualityGuard.enabled: true`（旧版配置文件缺失该段落时自动补齐）；
+   - 先平滑重启主容器生成内部探测凭证 `bootstrap.json`，再构建并拉起 `grok2api-egress-quality-guard`，后台即可实时显示状态，并通过 `.env` 的 `COMPOSE_PROFILES` 持久化。
+2. **思考模型防降智/丢推理自动换号重试 (`qualityGuard.requestRetry`)**
+   - 当 `grok-4.6` 等推理模型出现流式缺失 `reasoning` 或严重降速时自动拦截并换号重试，可选开启首击自动停用问题号（`autoDisable`）。
+3. **Cloudflare WARP 容器落地代理 (`warp` Compose Profile)**
+   - 一键注入并启动 `caomingjun/warp` 容器，在 Web 后台出口代理中添加 `socks5://warp:1080` 即可作为本地干净落地出口。
+4. **反向代理真实客户端 IP 透传 (`server.trustedProxies`)**
+   - 套用 Nginx / Caddy 时一键写入可信代理 IP 或网段（自动拦截不安全的 `0.0.0.0/0` 与 `::/0`）。
+5. **Redis 运行时存储切换 (`runtimeStore.driver`)**
+   - 支持在默认单机内存（`memory`）与外部 `Redis` 之间一键切换。
+6. **Swagger 在线接口文档开关 (`server.swaggerEnabled`)**
+   - 按需开启或关闭 `/swagger` 调试页面。
+
+---
+
+## 四、日常运维命令 (`grok2api`)
 
 | 命令 | 说明 |
 | :--- | :--- |
 | `grok2api` | 打开交互式数字运维管理面板 |
-| `grok2api status` | 查看容器运行状态、监听端口与访问地址摘要 |
-| `grok2api update` | 自动备份配置、拉取最新镜像滚动更新并清理悬空旧镜像 |
-| `grok2api restart` / `start` / `stop` | 重启 / 启动 / 停止服务 |
-| `grok2api logs` | 查看容器实时日志（`Ctrl+C` 退出查看） |
-| `grok2api config` | 修改监听端口、切换镜像加速源、切换 `secureCookies` 或编辑 `config.yaml` |
-| `grok2api backup` | 一键将 `config.yaml`、`.env` 与容器 `/app/data` 数据卷打包备份至 `/opt/grok2api/backups/` |
-| `grok2api install` | 重新运行安装/重配向导（自动保留现有加密密钥） |
-| `grok2api uninstall` | 卸载服务（支持「仅删容器保留数据」或输入 `DELETE` 彻底清除全部数据） |
+| `grok2api addons` | 打开**扩展组件与高级功能开关中心** |
+| `grok2api enable-quality-guard` | 在现有基础版上一键增量开启 `qualityGuard` 与 `quality-guard` Sidecar |
+| `grok2api disable-quality-guard` | 一键关闭 `qualityGuard` 并移除 Sidecar 容器 |
+| `grok2api status` | 查看容器运行状态、监听端口、已启用扩展与访问地址 |
+| `grok2api update` | 自动备份配置、拉取最新主镜像并同步更新已启用的 Sidecar |
+| `grok2api self-update` | 从 GitHub 热更新 `/usr/local/bin/grok2api` 脚本自身 |
+| `grok2api restart` / `start` / `stop` | 重启 / 启动 / 停止主服务及已启用的附属容器 |
+| `grok2api logs` | 实时查看主容器与 Sidecar 日志（`Ctrl+C` 退出查看） |
+| `grok2api config` | 修改监听端口、镜像源、GitHub 加速前缀、`secureCookies` 或手动编辑 `config.yaml` |
+| `grok2api backup` | 一键打包备份 `config.yaml`、`.env` 与容器 `/app/data` 数据目录 |
+| `grok2api uninstall` | 卸载服务（支持「仅删容器保留数据」或输入 `DELETE` 彻底清空） |

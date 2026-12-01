@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# grok2api Linux 交互式一键安装与日常运维脚本 (Bash + Docker Compose)
+# grok2api Linux 交互式一键安装与日常运维脚本 v2 (Bash + Docker Compose + 扩展组件)
 # 上游项目: https://github.com/chenyme/grok2api (Go + React 架构)
 # 脚本仓库: https://github.com/aichenshidelibing/za/tree/main/grok2api-installer
 #
 # 核心功能:
-#   1. 环境自检与补齐: 校验 root 权限与 amd64/arm64 架构，自动补装 curl/openssl/tar 与 Docker Compose v2
+#   1. 基础安装向导: 校验 root 与 amd64/arm64 架构，自动安装 curl/openssl/tar 与 Docker Compose v2
 #   2. 国内外双模式: 支持海外直连与中国大陆镜像加速 (Docker 安装源 / GHCR 镜像加速 / GitHub Raw 加速)
-#   3. 安全密钥幂等生成: 自动生成 jwtSecret 与 credentialEncryptionKey；重装/升级绝不覆盖已有密钥
+#   3. 密钥幂等保护: 自动生成 jwtSecret 与 credentialEncryptionKey；重装/升级绝不覆盖已有密钥
 #   4. 最小权限挂载: 适配官方容器非 root 用户 (UID/GID 10001)，config.yaml 设为 0:10001 (0640)
-#   5. 数据库与反代引导: 默认单机 SQLite，可选外部 PostgreSQL (自动拦截旧版 +asyncpg 错误格式) 及 HTTPS Cookie 开关
-#   6. 全局 grok2api 命令: 支持交互式运维菜单与 status/update/logs/restart/config/backup/uninstall 子命令
+#   5. 增量扩展中心 (addons): 在基础版之上按需一键开启/关闭未默认启用的高级功能:
+#      • qualityGuard + quality-guard Sidecar (自动补齐构建文件并开启后台实时出口质量监控)
+#      • qualityGuard.requestRetry (思考模型丢推理/降智自动拦截与换号重试)
+#      • Cloudflare WARP 本地 SOCKS5 落地容器 (warp profile -> socks5://warp:1080)
+#      • server.trustedProxies (Nginx/Caddy 反代真实客户端 IP 透传，自动拦截 0.0.0.0/0)
+#      • runtimeStore Redis 切换 & Swagger 接口文档开关
+#   6. 全局 grok2api 命令: 支持 status/update/addons/enable-quality-guard/self-update/backup 等子命令
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -40,10 +45,14 @@ DEFAULT_IMAGE="ghcr.io/chenyme/grok2api:latest"
 SCRIPT_RAW_URL="https://raw.githubusercontent.com/aichenshidelibing/za/main/grok2api-installer/install.sh"
 COMPOSE_RAW_URL="https://raw.githubusercontent.com/chenyme/grok2api/main/docker-compose.yml"
 CONFIG_EXAMPLE_RAW_URL="https://raw.githubusercontent.com/chenyme/grok2api/main/config.example.yaml"
+QG_DOCKERFILE_RAW_URL="https://raw.githubusercontent.com/chenyme/grok2api/main/tools/egress-quality-guard/Dockerfile"
+QG_SCRIPT_RAW_URL="https://raw.githubusercontent.com/chenyme/grok2api/main/tools/egress-quality-guard/quality_guard.py"
 
 META_CONF="/etc/grok2api-installer.conf"
 CLI_BIN="/usr/local/bin/grok2api"
 CONTAINER_NAME="grok2api"
+QG_CONTAINER_NAME="grok2api-egress-quality-guard"
+WARP_CONTAINER_NAME="warp"
 CONTAINER_UID="10001"
 CONTAINER_GID="10001"
 
@@ -151,6 +160,40 @@ normalize_prefix() {
         p="${p}/"
     fi
     printf '%s' "${p}"
+}
+
+# CSV Profiles 集合辅助函数 (用于管理 .env 中的 COMPOSE_PROFILES)
+csv_has_item() {
+    local csv="${1:-}"
+    local target="$2"
+    [[ ",${csv}," == *",${target},"* ]]
+}
+
+csv_add_item() {
+    local csv="${1:-}"
+    local item="$2"
+    if csv_has_item "${csv}" "${item}"; then
+        printf '%s' "${csv}"
+    elif [[ -z "${csv}" ]]; then
+        printf '%s' "${item}"
+    else
+        printf '%s,%s' "${csv}" "${item}"
+    fi
+}
+
+csv_remove_item() {
+    local csv="${1:-}"
+    local target="$2"
+    local out=""
+    local part
+    IFS=',' read -ra parts <<< "${csv}"
+    for part in "${parts[@]}"; do
+        part="$(trim_ws "${part}")"
+        if [[ -n "${part}" && "${part}" != "${target}" ]]; then
+            out="$( [[ -z "${out}" ]] && printf '%s' "${part}" || printf '%s,%s' "${out}" "${part}" )"
+        fi
+    done
+    printf '%s' "${out}"
 }
 
 # ----------------------------- 元数据读写 -------------------------------------
@@ -317,10 +360,10 @@ is_valid_port() {
 
 is_port_occupied_by_other() {
     local port="$1"
-    # 如果是我们自己的 grok2api 容器正在监听该端口，不算外部冲突
+    local ignore_container="${2:-${CONTAINER_NAME}}"
     if command -v docker >/dev/null 2>&1; then
         local own_ports
-        own_ports="$(docker ps --filter "name=^/${CONTAINER_NAME}$" --format '{{.Ports}}' 2>/dev/null || true)"
+        own_ports="$(docker ps --filter "name=^/${ignore_container}$" --format '{{.Ports}}' 2>/dev/null || true)"
         if [[ "${own_ports}" == *":${port}->"* ]]; then
             return 1
         fi
@@ -368,7 +411,7 @@ validate_postgres_dsn() {
     return 0
 }
 
-# ----------------------------- 内置标准兜底模板 -------------------------------
+# ----------------------------- 内置完整兜底模板 -------------------------------
 write_fallback_compose() {
     local target="$1"
     cat > "${target}" <<'EOF'
@@ -394,9 +437,105 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  # ================================ WARP ================================
+  # 如果出口 IP 不干净，可启用 warp profile 作为本地 SOCKS5 落地代理 (socks5://warp:1080)
+  # warp:
+  #   container_name: warp
+  #   image: caomingjun/warp:latest
+  #   profiles: ["warp"]
+  #   restart: unless-stopped
+  #   ports:
+  #     - "127.0.0.1:1080:1080"
+  #   environment:
+  #     - WARP_SLEEP=2
+  #   cap_add:
+  #     - NET_ADMIN
+
+  # ================================ EGRESS QUALITY GUARD ================================
+  egress-quality-guard:
+    container_name: grok2api-egress-quality-guard
+    profiles: ["quality-guard"]
+    build:
+      context: .
+      dockerfile: tools/egress-quality-guard/Dockerfile
+    environment:
+      GROK2API_BASE_URL: ${GROK2API_BASE_URL:-http://grok2api:8000}
+    depends_on:
+      grok2api:
+        condition: service_healthy
+    volumes:
+      - quality_guard_state:/var/lib/grok2api-quality-guard
+    restart: "on-failure:5"
+    init: true
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+
 volumes:
   grok2api-data:
   quality_guard_state:
+EOF
+}
+
+write_fallback_qg_dockerfile() {
+    local target="$1"
+    cat > "${target}" <<'EOF'
+FROM python:3.12-alpine
+
+RUN addgroup -S -g 10001 quality-guard && \
+    adduser -S -D -H -u 10001 -G quality-guard quality-guard && \
+    mkdir -p /var/lib/grok2api-quality-guard && \
+    chown -R quality-guard:quality-guard /var/lib/grok2api-quality-guard && \
+    chmod 0700 /var/lib/grok2api-quality-guard
+
+COPY tools/egress-quality-guard/quality_guard.py /usr/local/bin/grok2api-egress-quality-guard
+RUN chmod 0755 /usr/local/bin/grok2api-egress-quality-guard
+
+USER quality-guard
+VOLUME ["/var/lib/grok2api-quality-guard"]
+ENTRYPOINT ["/usr/local/bin/grok2api-egress-quality-guard"]
+EOF
+}
+
+write_quality_guard_yaml_section() {
+    local qg_enabled="${1:-false}"
+    local rr_enabled="${2:-false}"
+    local rr_autodisable="${3:-false}"
+    cat <<EOF
+
+# [按需启用] Grok Build 出口质量守护。配合 quality-guard Compose profile 使用。
+qualityGuard:
+  enabled: ${qg_enabled}
+  model: "grok-4.6"
+  mode: hybrid # passive | active | hybrid
+  activeInterval: 30m
+  passivePollInterval: 5s
+  softTPS: 500
+  hardTPS: 1000
+  consecutiveSoft: 2
+  consecutiveErrors: 2
+  quarantineDuration: 5m
+  noAccountBackoff: 5m
+  minimumHealthyNodes: 3
+  maxOutputTokens: 384
+  failClosed: false
+  minimumGenerationWindow: 1s
+  rotationURL: ""
+  rotationToken: ""
+  rotationTimeout: 45s
+  nodeIDs: []
+  rotatableNodeIDs: []
+  requestRetry:
+    enabled: ${rr_enabled}
+    maxAttempts: 6
+    holdTimeout: 30s
+    minOutputTokens: 8
+    onExhausted: fail_closed # fail_open | fail_closed
+    autoDisable: ${rr_autodisable}
+    accountCooldown: 12h
+    idleAccountCooldown: 15m
+    minEncryptedBytes: 256
+    encryptedBytesPerReasoningToken: 4
 EOF
 }
 
@@ -404,7 +543,6 @@ write_fallback_config_example() {
     local target="$1"
     cat > "${target}" <<'EOF'
 server:
-  # [通常不要修改] Docker 镜像会通过启动参数覆盖为 0.0.0.0:8000
   listen: "127.0.0.1:8000"
   maxBodyBytes: 33554432
   trustedProxies: []
@@ -418,52 +556,99 @@ auth:
   secureCookies: false
 
 secrets:
-  # [必须修改] 至少 32 个字符。快速生成：openssl rand -hex 32
   jwtSecret: "replace-with-at-least-32-characters"
-  # [必须修改] Base64 编码的 32 字节密钥。快速生成：openssl rand -base64 32
   credentialEncryptionKey: "replace-with-base64-key"
 
 bootstrapAdmin:
   username: "admin"
-  # [必须修改] 首次启动前替换为强密码
   password: "replace-with-a-strong-password"
 
 frontend:
-  # [通常不要修改] Go 服务同源托管的前端构建目录
   staticPath: "./frontend/dist"
 
 database:
-  # [按需修改] 单实例使用 sqlite；多实例改为 postgres
   driver: sqlite # sqlite | postgres
   sqlite:
-    # [通常不要修改] 相对路径以本配置文件所在目录为基准
     path: "./data/backend.db"
   postgres:
-    # [必须修改：仅 driver=postgres] 填写真实 DSN，并按需启用 sslmode
-    # 也可通过 GROK2API_DATABASE_URL 注入；非空环境变量会覆盖本字段并自动选择 postgres
     dsn: "postgres://user:password@127.0.0.1:5432/grok2api?sslmode=disable"
+    maxOpenConns: 50
+    maxIdleConns: 10
+
+runtimeStore:
+  driver: memory # memory | redis
+  redis:
+    address: "127.0.0.1:6379"
+    username: ""
+    password: ""
+    database: 0
+    keyPrefix: "grok2api:"
+    tls: false
+
+deployment:
+  replicas: 1
+  instanceID: ""
+  clusterID: "grok2api"
+  sharedMedia: false
+
+media:
+  driver: local
+  local:
+    path: "./data/media"
+
+routing:
+  reasoningReplayEnabled: true
+  reasoningReplayTTL: 1h
+  reasoningReplayMaxEntries: 10240
+  accountIsolatedConnections: false
+  segmentedSelectorEnabled: true
+  segmentedSelectorMinCandidates: 3000
+  segmentedSelectorWindowSize: 64
+  autoAssignMaxNodeShare: 0
+  autoAssignMaxMigrationShare: 0
+
+audit:
+  bufferSize: 16384
+  batchSize: 256
+  flushInterval: 250ms
+  commitDelay: 5ms
+  retentionDays: 7
+  ledgerMode: enforce # observe | enforce
+  ledgerFailureThreshold: 1
+  ledgerUnhealthyGrace: 10s
+  ledgerQueueHighWatermarkPercent: 90
 EOF
+    write_quality_guard_yaml_section "false" "false" "false" >> "${target}"
 }
 
 fetch_or_fallback() {
     local raw_url="$1"
     local dest="$2"
-    local fallback_fn="$3"
+    local fallback_fn="${3:-}"
     local final_url="${GH_PROXY_PREFIX}${raw_url}"
 
     TMP_DIR="${TMP_DIR:-$(mktemp -d)}"
-    local tmp_file="${TMP_DIR}/$(basename "${dest}").dl"
+    local tmp_file="${TMP_DIR}/$(basename "${dest}").$$.$RANDOM.dl"
 
-    if curl -fsSL --connect-timeout 8 --max-time 20 "${final_url}" -o "${tmp_file}" 2>/dev/null && [[ -s "${tmp_file}" ]]; then
+    if curl -fsSL --connect-timeout 8 --max-time 25 "${final_url}" -o "${tmp_file}" 2>/dev/null && [[ -s "${tmp_file}" ]]; then
         tr -d '\r' < "${tmp_file}" > "${dest}"
-        ok "已从上游获取最新 $(basename "${dest}")"
-    else
+        ok "已从上游同步最新 $(basename "${dest}")"
+        return 0
+    fi
+
+    if [[ -n "${fallback_fn}" ]]; then
         warn "无法从 ${final_url} 拉取文件，自动启用脚本内置标准模板: $(basename "${dest}")"
         "${fallback_fn}" "${dest}"
+        return 0
     fi
+
+    err "无法下载必需文件: ${final_url}"
+    return 1
 }
 
 # ----------------------------- YAML 解析与安全渲染 ----------------------------
+# 支持二级键 (extract_yaml_field file "qualityGuard" "enabled")
+# 与三级键   (extract_yaml_sub_field file "qualityGuard" "requestRetry" "enabled")
 extract_yaml_field() {
     local file="$1"
     local section="$2"
@@ -474,8 +659,15 @@ extract_yaml_field() {
         /^[^[:space:]#]+:/ {
             sec = $1
             sub(/:.*/, "", sec)
+            subsec = ""
+            next
         }
-        sec == target_sec && $1 == (target_key ":") {
+        sec == target_sec && /^[[:space:]]{2}[^[:space:]#]+:[[:space:]]*(#.*)?$/ {
+            subsec = $1
+            sub(/:.*/, "", subsec)
+            next
+        }
+        sec == target_sec && subsec == "" && /^[[:space:]]{2}[^[:space:]#]+:/ && $1 == (target_key ":") {
             line = $0
             sub(/^[[:space:]]*[^:]+:[[:space:]]*/, "", line)
             if (line ~ /^"/) {
@@ -510,6 +702,41 @@ extract_yaml_field() {
     ' "${file}"
 }
 
+extract_yaml_sub_field() {
+    local file="$1"
+    local section="$2"
+    local sub_section="$3"
+    local key="$4"
+
+    [[ -f "${file}" ]] || return 0
+    awk -v t_sec="${section}" -v t_sub="${sub_section}" -v t_key="${key}" '
+        /^[^[:space:]#]+:/ {
+            sec = $1
+            sub(/:.*/, "", sec)
+            subsec = ""
+            next
+        }
+        sec == t_sec && /^[[:space:]]{2}[^[:space:]#]+:/ {
+            k = $1
+            sub(/:.*/, "", k)
+            if ($0 ~ /^[[:space:]]{2}[^[:space:]#]+:[[:space:]]*(#.*)?$/) {
+                subsec = k
+                next
+            } else {
+                subsec = ""
+            }
+        }
+        sec == t_sec && subsec == t_sub && /^[[:space:]]{4}[^[:space:]#]+:/ && $1 == (t_key ":") {
+            line = $0
+            sub(/^[[:space:]]*[^:]+:[[:space:]]*/, "", line)
+            sub(/[[:space:]]*(#.*)?$/, "", line)
+            gsub(/^["\x27]|["\x27]$/, "", line)
+            print line
+            exit
+        }
+    ' "${file}"
+}
+
 extract_env_field() {
     local file="$1"
     local key="$2"
@@ -524,6 +751,15 @@ extract_env_field() {
     ' "${file}"
 }
 
+apply_config_permissions() {
+    local cfg="$1"
+    if chown "0:${CONTAINER_GID}" "${cfg}" 2>/dev/null; then
+        chmod 0640 "${cfg}"
+    else
+        chmod 0644 "${cfg}"
+    fi
+}
+
 render_config_yaml() {
     local template_file="$1"
     local output_file="$2"
@@ -532,6 +768,9 @@ render_config_yaml() {
     local admin_user="$5"
     local admin_pass="$6"
     local secure_cookies="$7"
+    local qg_enabled="${8:-false}"
+    local rr_enabled="${9:-false}"
+    local rr_autodisable="${10:-false}"
 
     TMP_DIR="${TMP_DIR:-$(mktemp -d)}"
     local rendered="${TMP_DIR}/config.rendered.yaml"
@@ -541,66 +780,86 @@ render_config_yaml() {
     USER_VAL="$(yaml_escape_dq "${admin_user}")" \
     PASS_VAL="$(yaml_escape_dq "${admin_pass}")" \
     SECURE_VAL="${secure_cookies}" \
+    QG_VAL="${qg_enabled}" \
+    RR_VAL="${rr_enabled}" \
+    RR_AUTO_VAL="${rr_autodisable}" \
     awk '
         /^[^[:space:]#]+:/ {
             sec = $1
             sub(/:.*/, "", sec)
+            subsec = ""
         }
-        sec == "secrets" && /^[[:space:]]+jwtSecret:/ {
-            match($0, /^[[:space:]]+/)
-            indent = substr($0, RSTART, RLENGTH)
-            print indent "jwtSecret: \"" ENVIRON["JWT_VAL"] "\""
+        sec == "qualityGuard" && /^[[:space:]]{2}[^[:space:]#]+:[[:space:]]*(#.*)?$/ {
+            subsec = $1
+            sub(/:.*/, "", subsec)
+        }
+        sec == "secrets" && /^[[:space:]]{2}jwtSecret:/ {
+            print "  jwtSecret: \"" ENVIRON["JWT_VAL"] "\""
             next
         }
-        sec == "secrets" && /^[[:space:]]+credentialEncryptionKey:/ {
-            match($0, /^[[:space:]]+/)
-            indent = substr($0, RSTART, RLENGTH)
-            print indent "credentialEncryptionKey: \"" ENVIRON["CRED_VAL"] "\""
+        sec == "secrets" && /^[[:space:]]{2}credentialEncryptionKey:/ {
+            print "  credentialEncryptionKey: \"" ENVIRON["CRED_VAL"] "\""
             next
         }
-        sec == "bootstrapAdmin" && /^[[:space:]]+username:/ {
-            match($0, /^[[:space:]]+/)
-            indent = substr($0, RSTART, RLENGTH)
-            print indent "username: \"" ENVIRON["USER_VAL"] "\""
+        sec == "bootstrapAdmin" && /^[[:space:]]{2}username:/ {
+            print "  username: \"" ENVIRON["USER_VAL"] "\""
             next
         }
-        sec == "bootstrapAdmin" && /^[[:space:]]+password:/ {
-            match($0, /^[[:space:]]+/)
-            indent = substr($0, RSTART, RLENGTH)
-            print indent "password: \"" ENVIRON["PASS_VAL"] "\""
+        sec == "bootstrapAdmin" && /^[[:space:]]{2}password:/ {
+            print "  password: \"" ENVIRON["PASS_VAL"] "\""
             next
         }
-        sec == "auth" && /^[[:space:]]+secureCookies:/ {
-            match($0, /^[[:space:]]+/)
-            indent = substr($0, RSTART, RLENGTH)
-            print indent "secureCookies: " ENVIRON["SECURE_VAL"]
+        sec == "auth" && /^[[:space:]]{2}secureCookies:/ {
+            print "  secureCookies: " ENVIRON["SECURE_VAL"]
+            next
+        }
+        sec == "qualityGuard" && subsec == "" && /^[[:space:]]{2}enabled:/ {
+            print "  enabled: " ENVIRON["QG_VAL"]
+            next
+        }
+        sec == "qualityGuard" && subsec == "requestRetry" && /^[[:space:]]{4}enabled:/ {
+            print "    enabled: " ENVIRON["RR_VAL"]
+            next
+        }
+        sec == "qualityGuard" && subsec == "requestRetry" && /^[[:space:]]{4}autoDisable:/ {
+            print "    autoDisable: " ENVIRON["RR_AUTO_VAL"]
             next
         }
         { print $0 }
     ' "${template_file}" > "${rendered}"
 
+    if ! grep -q '^qualityGuard:' "${rendered}"; then
+        write_quality_guard_yaml_section "${qg_enabled}" "${rr_enabled}" "${rr_autodisable}" >> "${rendered}"
+    fi
+
     mv -f "${rendered}" "${output_file}"
     apply_config_permissions "${output_file}"
 }
 
-update_single_yaml_bool() {
+update_single_yaml_scalar() {
     local file="$1"
     local section="$2"
     local key="$3"
-    local bool_val="$4"
+    local raw_val="$4"
 
     TMP_DIR="${TMP_DIR:-$(mktemp -d)}"
-    local tmp_out="${TMP_DIR}/config.bool.yaml"
+    local tmp_out="${TMP_DIR}/config.scalar.yaml"
 
-    awk -v t_sec="${section}" -v t_key="${key}" -v b_val="${bool_val}" '
+    RAW_VAL="${raw_val}" awk -v t_sec="${section}" -v t_key="${key}" '
         /^[^[:space:]#]+:/ {
             sec = $1
             sub(/:.*/, "", sec)
+            subsec = ""
         }
-        sec == t_sec && $1 == (t_key ":") {
-            match($0, /^[[:space:]]+/)
-            indent = substr($0, RSTART, RLENGTH)
-            print indent t_key ": " b_val
+        sec == t_sec && /^[[:space:]]{2}[^[:space:]#]+:[[:space:]]*(#.*)?$/ {
+            k = $1
+            sub(/:.*/, "", k)
+            if (k != t_key) {
+                subsec = k
+            }
+        }
+        sec == t_sec && subsec == "" && /^[[:space:]]{2}[^[:space:]#]+:/ && $1 == (t_key ":") {
+            print "  " t_key ": " ENVIRON["RAW_VAL"]
             next
         }
         { print $0 }
@@ -610,14 +869,126 @@ update_single_yaml_bool() {
     apply_config_permissions "${file}"
 }
 
-apply_config_permissions() {
-    local cfg="$1"
-    # 容器内以 grok2api (UID 10001, GID 10001) 运行，宿主机设为 root:10001 + 0640 防止普通用户偷看密钥
-    if chown "0:${CONTAINER_GID}" "${cfg}" 2>/dev/null; then
-        chmod 0640 "${cfg}"
-    else
-        chmod 0644 "${cfg}"
+update_nested_yaml_scalar() {
+    local file="$1"
+    local section="$2"
+    local sub_section="$3"
+    local key="$4"
+    local raw_val="$5"
+
+    TMP_DIR="${TMP_DIR:-$(mktemp -d)}"
+    local tmp_out="${TMP_DIR}/config.nested.yaml"
+
+    RAW_VAL="${raw_val}" awk -v t_sec="${section}" -v t_sub="${sub_section}" -v t_key="${key}" '
+        /^[^[:space:]#]+:/ {
+            sec = $1
+            sub(/:.*/, "", sec)
+            subsec = ""
+        }
+        sec == t_sec && /^[[:space:]]{2}[^[:space:]#]+:/ {
+            k = $1
+            sub(/:.*/, "", k)
+            if ($0 ~ /^[[:space:]]{2}[^[:space:]#]+:[[:space:]]*(#.*)?$/) {
+                subsec = k
+                print $0
+                next
+            } else {
+                subsec = ""
+            }
+        }
+        sec == t_sec && subsec == t_sub && /^[[:space:]]{4}[^[:space:]#]+:/ && $1 == (t_key ":") {
+            print "    " t_key ": " ENVIRON["RAW_VAL"]
+            next
+        }
+        { print $0 }
+    ' "${file}" > "${tmp_out}"
+
+    mv -f "${tmp_out}" "${file}"
+    apply_config_permissions "${file}"
+}
+
+ensure_quality_guard_section_in_yaml() {
+    local cfg_file="$1"
+    if ! grep -q '^qualityGuard:' "${cfg_file}"; then
+        info "检测到旧版 config.yaml 缺少 qualityGuard 段落，正在自动补齐默认配置块..."
+        write_quality_guard_yaml_section "false" "false" "false" >> "${cfg_file}"
+        apply_config_permissions "${cfg_file}"
     fi
+}
+
+ensure_runtime_store_section_in_yaml() {
+    local cfg_file="$1"
+    if ! grep -q '^runtimeStore:' "${cfg_file}"; then
+        cat >> "${cfg_file}" <<'EOF'
+
+runtimeStore:
+  driver: memory # memory | redis
+  redis:
+    address: "127.0.0.1:6379"
+    username: ""
+    password: ""
+    database: 0
+    keyPrefix: "grok2api:"
+    tls: false
+EOF
+        apply_config_permissions "${cfg_file}"
+    fi
+}
+
+update_trusted_proxies_yaml() {
+    local cfg_file="$1"
+    local csv_list="$2"
+
+    # 转换逗号分隔 IP/CIDR 为行内 YAML 数组: ["127.0.0.1", "172.16.0.0/12"]
+    local yaml_arr="[]"
+    if [[ -n "${csv_list}" ]]; then
+        local items=()
+        local raw_item
+        IFS=',' read -ra raw_arr <<< "${csv_list}"
+        for raw_item in "${raw_arr[@]}"; do
+            raw_item="$(trim_ws "${raw_item}")"
+            [[ -z "${raw_item}" ]] && continue
+            if [[ "${raw_item}" == "0.0.0.0/0" || "${raw_item}" == "::/0" || "${raw_item}" == "*" ]]; then
+                err "禁止将 ${raw_item} 设为 trustedProxies (grok2api 会拒绝全通网段以防止伪造 X-Forwarded-For)！"
+                return 1
+            fi
+            items+=("\"$(yaml_escape_dq "${raw_item}")\"")
+        done
+        if [[ ${#items[@]} -gt 0 ]]; then
+            local joined=""
+            local it
+            for it in "${items[@]}"; do
+                joined="$( [[ -z "${joined}" ]] && printf '%s' "${it}" || printf '%s, %s' "${joined}" "${it}" )"
+            done
+            yaml_arr="[${joined}]"
+        fi
+    fi
+
+    # 如果原来是多行列表形式，也安全收敛为单行数组
+    TMP_DIR="${TMP_DIR:-$(mktemp -d)}"
+    local tmp_out="${TMP_DIR}/config.tp.yaml"
+    TP_ARR="${yaml_arr}" awk '
+        /^[^[:space:]#]+:/ {
+            sec = $1
+            sub(/:.*/, "", sec)
+        }
+        skip_tp_items == 1 {
+            if ($0 ~ /^[[:space:]]{4}-[[:space:]]/) {
+                next
+            } else {
+                skip_tp_items = 0
+            }
+        }
+        sec == "server" && /^[[:space:]]{2}trustedProxies:/ {
+            print "  trustedProxies: " ENVIRON["TP_ARR"]
+            skip_tp_items = 1
+            next
+        }
+        { print $0 }
+    ' "${cfg_file}" > "${tmp_out}"
+
+    mv -f "${tmp_out}" "${cfg_file}"
+    apply_config_permissions "${cfg_file}"
 }
 
 write_env_file() {
@@ -626,8 +997,8 @@ write_env_file() {
     local image="$3"
     local tz="$4"
     local db_url="$5"
+    local profiles="${6:-}"
 
-    # Docker Compose .env 对单引号包裹的值不展开 $ 变量，防止密码中带 $ 被误解析
     local safe_db_url="${db_url//\'/}"
     cat > "${env_file}" <<EOF
 GROK2API_PORT=${port}
@@ -635,8 +1006,82 @@ GROK2API_IMAGE='${image}'
 TZ=${tz}
 GROK2API_CONFIG=./config.yaml
 GROK2API_DATABASE_URL='${safe_db_url}'
+COMPOSE_PROFILES=${profiles}
 EOF
     chmod 0600 "${env_file}"
+}
+
+update_env_profiles() {
+    local env_file="$1"
+    local new_profiles="$2"
+
+    local port img tz db
+    port="$(extract_env_field "${env_file}" "GROK2API_PORT")"
+    img="$(extract_env_field "${env_file}" "GROK2API_IMAGE")"
+    tz="$(extract_env_field "${env_file}" "TZ")"
+    db="$(extract_env_field "${env_file}" "GROK2API_DATABASE_URL")"
+
+    write_env_file "${env_file}" "${port:-8000}" "${img:-${DEFAULT_IMAGE}}" "${tz:-Asia/Shanghai}" "${db}" "${new_profiles}"
+}
+
+# ----------------------------- 扩展组件构建与编排保障 -------------------------
+ensure_compose_has_quality_guard() {
+    local compose_file="${INSTALL_DIR}/docker-compose.yml"
+    if ! grep -q 'egress-quality-guard:' "${compose_file}" 2>/dev/null; then
+        info "当前 docker-compose.yml 缺少 egress-quality-guard 服务定义，正在自动升级编排文件..."
+        fetch_or_fallback "${COMPOSE_RAW_URL}" "${compose_file}" write_fallback_compose
+        chmod 0644 "${compose_file}"
+    fi
+}
+
+ensure_quality_guard_build_files() {
+    local qg_dir="${INSTALL_DIR}/tools/egress-quality-guard"
+    mkdir -p "${qg_dir}"
+    chmod 0755 "${INSTALL_DIR}/tools" "${qg_dir}"
+
+    fetch_or_fallback "${QG_DOCKERFILE_RAW_URL}" "${qg_dir}/Dockerfile" write_fallback_qg_dockerfile
+    chmod 0644 "${qg_dir}/Dockerfile"
+
+    if ! fetch_or_fallback "${QG_SCRIPT_RAW_URL}" "${qg_dir}/quality_guard.py" ""; then
+        err "拉取 tools/egress-quality-guard/quality_guard.py 失败！"
+        err "若服务器在国内无法连接 raw.githubusercontent.com，可在 grok2api config 中设置 GitHub 加速前缀后重试。"
+        return 1
+    fi
+    chmod 0755 "${qg_dir}/quality_guard.py"
+    ok "Quality Guard 构建上下文已就绪 (${qg_dir})"
+}
+
+ensure_compose_has_uncommented_warp() {
+    local compose_file="${INSTALL_DIR}/docker-compose.yml"
+    if grep -Eq '^[[:space:]]{2}warp:' "${compose_file}" 2>/dev/null; then
+        return 0
+    fi
+
+    # 如果存在注释版的 warp 段落，将其解注；否则在 volumes: 之前插入标准 warp 服务定义
+    TMP_DIR="${TMP_DIR:-$(mktemp -d)}"
+    local tmp_c="${TMP_DIR}/compose.warp.yml"
+    awk '
+        /^volumes:/ && inserted == 0 {
+            print "  warp:"
+            print "    container_name: warp"
+            print "    image: caomingjun/warp:latest"
+            print "    profiles: [\"warp\"]"
+            print "    restart: unless-stopped"
+            print "    ports:"
+            print "      - \"127.0.0.1:1080:1080\""
+            print "    environment:"
+            print "      - WARP_SLEEP=2"
+            print "    cap_add:"
+            print "      - NET_ADMIN"
+            print ""
+            inserted = 1
+        }
+        { print $0 }
+    ' "${compose_file}" > "${tmp_c}"
+
+    mv -f "${tmp_c}" "${compose_file}"
+    chmod 0644 "${compose_file}"
+    ok "已在 docker-compose.yml 中激活 warp (profiles: [\"warp\"]) 服务定义"
 }
 
 # ----------------------------- 服务控制与健康探活 -----------------------------
@@ -646,11 +1091,11 @@ compose_cmd() {
 
 wait_for_healthy() {
     local port="$1"
-    local max_wait=35
+    local max_wait=40
     local elapsed=0
     local code=""
 
-    info "正在等待 grok2api 服务就绪 (端口: ${port}，最长等待 ${max_wait}s)..."
+    info "正在等待 grok2api 主服务就绪 (端口: ${port}，最长等待 ${max_wait}s)..."
     while (( elapsed < max_wait )); do
         local status
         status="$(docker inspect -f '{{.State.Status}}' "${CONTAINER_NAME}" 2>/dev/null || true)"
@@ -660,9 +1105,19 @@ wait_for_healthy() {
             return 1
         fi
 
-        code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${port}/" 2>/dev/null || true)"
+        code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${port}/readyz" 2>/dev/null || true)"
+        if [[ "${code}" != "200" ]]; then
+            code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${port}/" 2>/dev/null || true)"
+        fi
         if [[ "${code}" =~ ^[234][0-9][0-9]$ ]]; then
-            ok "服务探活通过 (HTTP ${code})"
+            ok "grok2api 主服务探活通过 (HTTP ${code})"
+            local profiles
+            profiles="$(extract_env_field "${INSTALL_DIR}/.env" "COMPOSE_PROFILES")"
+            if csv_has_item "${profiles}" "quality-guard"; then
+                local qg_state
+                qg_state="$(docker inspect -f '{{.State.Status}}' "${QG_CONTAINER_NAME}" 2>/dev/null || echo "starting")"
+                info "Quality Guard Sidecar 容器状态: ${qg_state}"
+            fi
             return 0
         fi
         sleep 1
@@ -710,7 +1165,7 @@ check_firewall_hint() {
     fi
 }
 
-# ----------------------------- 注册全局 grok2api 命令 -------------------------
+# ----------------------------- 注册与自更新全局命令 ---------------------------
 register_cli() {
     local src_path="${BASH_SOURCE[0]:-}"
     if [[ -n "${src_path}" && -f "${src_path}" ]]; then
@@ -726,7 +1181,6 @@ register_cli() {
         return 0
     fi
 
-    # 兼容 curl -fsSL ... | sudo bash 管道执行场景
     local dl_url="${GH_PROXY_PREFIX}${SCRIPT_RAW_URL}"
     info "检测到通过管道运行，正在将管理脚本安装至 ${CLI_BIN} ..."
     if curl -fsSL --connect-timeout 8 --max-time 20 "${dl_url}" -o "${CLI_BIN}" && [[ -s "${CLI_BIN}" ]]; then
@@ -738,11 +1192,244 @@ register_cli() {
     fi
 }
 
+cmd_self_update() {
+    require_root
+    load_meta
+    section "更新 grok2api 安装运维脚本自身"
+    local dl_url="${GH_PROXY_PREFIX}${SCRIPT_RAW_URL}"
+    TMP_DIR="${TMP_DIR:-$(mktemp -d)}"
+    local new_bin="${TMP_DIR}/grok2api.new"
+
+    if curl -fsSL --connect-timeout 8 --max-time 25 "${dl_url}" -o "${new_bin}" && [[ -s "${new_bin}" ]]; then
+        tr -d '\r' < "${new_bin}" > "${CLI_BIN}"
+        chmod 0755 "${CLI_BIN}"
+        ok "全局命令 ${CLI_BIN} 已更新至最新版本！"
+    else
+        err "从 ${dl_url} 下载最新脚本失败，请检查网络连接或 GitHub 加速前缀设置。"
+        return 1
+    fi
+}
+
+# ----------------------------- 增量开关 Quality Guard -------------------------
+enable_quality_guard_action() {
+    local ask_retry="${1:-1}"
+    ensure_installed
+
+    local cfg_file="${INSTALL_DIR}/config.yaml"
+    local env_file="${INSTALL_DIR}/.env"
+    local backup_cfg="${cfg_file}.bak.$(date +%Y%m%d%H%M%S)"
+    cp -a "${cfg_file}" "${backup_cfg}"
+    chmod 0600 "${backup_cfg}"
+
+    ensure_compose_has_quality_guard
+    ensure_quality_guard_build_files
+    ensure_quality_guard_section_in_yaml "${cfg_file}"
+
+    update_single_yaml_scalar "${cfg_file}" "qualityGuard" "enabled" "true"
+
+    if [[ "${ask_retry}" == "1" ]]; then
+        local cur_rr
+        cur_rr="$(extract_yaml_sub_field "${cfg_file}" "qualityGuard" "requestRetry" "enabled")"
+        if prompt_yn "是否同步开启思考模型防降智/丢推理自动换号重试 (qualityGuard.requestRetry)？" "$( [[ "${cur_rr}" == "true" ]] && echo "Y" || echo "Y" )"; then
+            update_nested_yaml_scalar "${cfg_file}" "qualityGuard" "requestRetry" "enabled" "true"
+            if prompt_yn "是否在首次确认丢推理/严重降速时立即自动停用问题账号 (autoDisable)？" "N"; then
+                update_nested_yaml_scalar "${cfg_file}" "qualityGuard" "requestRetry" "autoDisable" "true"
+            fi
+        fi
+    fi
+
+    local cur_profiles next_profiles
+    cur_profiles="$(extract_env_field "${env_file}" "COMPOSE_PROFILES")"
+    next_profiles="$(csv_add_item "${cur_profiles}" "quality-guard")"
+    update_env_profiles "${env_file}" "${next_profiles}"
+
+    info "正在重启主程序以生成内部探测凭证 (bootstrap.json)，并构建启动 egress-quality-guard Sidecar..."
+    if docker inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
+        compose_cmd restart "${CONTAINER_NAME}" || true
+    fi
+    compose_cmd up -d --build
+
+    local port
+    port="$(extract_env_field "${env_file}" "GROK2API_PORT")"
+    wait_for_healthy "${port:-8000}"
+    ok "Quality Guard 已成功开启并运行！现在刷新管理后台即可看到实时探测状态。"
+}
+
+disable_quality_guard_action() {
+    ensure_installed
+    local cfg_file="${INSTALL_DIR}/config.yaml"
+    local env_file="${INSTALL_DIR}/.env"
+
+    ensure_quality_guard_section_in_yaml "${cfg_file}"
+    update_single_yaml_scalar "${cfg_file}" "qualityGuard" "enabled" "false"
+
+    local cur_profiles next_profiles
+    cur_profiles="$(extract_env_field "${env_file}" "COMPOSE_PROFILES")"
+    next_profiles="$(csv_remove_item "${cur_profiles}" "quality-guard")"
+    update_env_profiles "${env_file}" "${next_profiles}"
+
+    docker rm -f "${QG_CONTAINER_NAME}" >/dev/null 2>&1 || true
+    compose_cmd restart "${CONTAINER_NAME}" || compose_cmd up -d
+
+    local port
+    port="$(extract_env_field "${env_file}" "GROK2API_PORT")"
+    wait_for_healthy "${port:-8000}"
+    ok "Quality Guard 及 Sidecar 容器已关闭。"
+}
+
+# ----------------------------- 扩展组件中心 (addons) --------------------------
+cmd_addons() {
+    require_root
+    ensure_installed
+
+    while true; do
+        local cfg_file="${INSTALL_DIR}/config.yaml"
+        local env_file="${INSTALL_DIR}/.env"
+        ensure_quality_guard_section_in_yaml "${cfg_file}"
+        ensure_runtime_store_section_in_yaml "${cfg_file}"
+
+        local profiles qg_cfg rr_cfg rr_auto tp_val rs_driver sw_val
+        profiles="$(extract_env_field "${env_file}" "COMPOSE_PROFILES")"
+        qg_cfg="$(extract_yaml_field "${cfg_file}" "qualityGuard" "enabled")"
+        rr_cfg="$(extract_yaml_sub_field "${cfg_file}" "qualityGuard" "requestRetry" "enabled")"
+        rr_auto="$(extract_yaml_sub_field "${cfg_file}" "qualityGuard" "requestRetry" "autoDisable")"
+        tp_val="$(extract_yaml_field "${cfg_file}" "server" "trustedProxies")"
+        rs_driver="$(extract_yaml_field "${cfg_file}" "runtimeStore" "driver")"
+        sw_val="$(extract_yaml_field "${cfg_file}" "server" "swaggerEnabled")"
+
+        local qg_badge="${YELLOW}未启用${NC}"
+        if [[ "${qg_cfg}" == "true" ]] && csv_has_item "${profiles}" "quality-guard"; then
+            qg_badge="${GREEN}已开启 (Sidecar 生效中)${NC}"
+        elif [[ "${qg_cfg}" == "true" ]]; then
+            qg_badge="${YELLOW}仅 YAML 开启，Sidecar 未启动${NC}"
+        fi
+
+        local rr_badge="${YELLOW}关闭${NC}"
+        if [[ "${rr_cfg}" == "true" || "${rr_auto}" == "true" ]]; then
+            rr_badge="${GREEN}已开启 (enabled=${rr_cfg:-false}, autoDisable=${rr_auto:-false})${NC}"
+        fi
+
+        local warp_badge="${YELLOW}未启用${NC}"
+        if csv_has_item "${profiles}" "warp"; then
+            warp_badge="${GREEN}已开启 (socks5://warp:1080)${NC}"
+        fi
+
+        section "扩展组件与未默认启用功能管理 (在基础版上增量开关)"
+        echo -e "  ${CYAN}1)${NC} 出口质量守卫 (qualityGuard + quality-guard 容器)  [${qg_badge}]"
+        echo -e "  ${CYAN}2)${NC} 思考模型防降智/丢推理自动重试 (requestRetry)      [${rr_badge}]"
+        echo -e "  ${CYAN}3)${NC} Cloudflare WARP 容器落地代理 (warp profile)       [${warp_badge}]"
+        echo -e "  ${CYAN}4)${NC} 反向代理真实 IP 透传 (server.trustedProxies)      [当前: ${CYAN}${tp_val:-[]}${NC}]"
+        echo -e "  ${CYAN}5)${NC} 运行时存储驱动切换 (runtimeStore: memory/redis)   [当前: ${CYAN}${rs_driver:-memory}${NC}]"
+        echo -e "  ${CYAN}6)${NC} Swagger 在线调试文档开关 (server.swaggerEnabled)  [当前: ${CYAN}${sw_val:-false}${NC}]"
+        echo -e "  ${CYAN}0)${NC} 返回上级菜单"
+        echo -e "${CYAN}${BOLD}============================================================${NC}"
+
+        local pick=""
+        prompt_read "请选择要开启/调整的功能项 [0-6]" "0" pick
+        case "${pick}" in
+            1)
+                if [[ "${qg_cfg}" == "true" ]] && csv_has_item "${profiles}" "quality-guard"; then
+                    if prompt_yn "Quality Guard 当前已开启，是否关闭它？" "N"; then
+                        disable_quality_guard_action
+                    else
+                        info "重新同步并重启 Quality Guard ..."
+                        enable_quality_guard_action "0"
+                    fi
+                else
+                    enable_quality_guard_action "1"
+                fi
+                ;;
+            2)
+                if [[ "${rr_cfg}" == "true" || "${rr_auto}" == "true" ]]; then
+                    if prompt_yn "是否关闭思考模型丢推理自动拦截与重试 (requestRetry)？" "Y"; then
+                        update_nested_yaml_scalar "${cfg_file}" "qualityGuard" "requestRetry" "enabled" "false"
+                        update_nested_yaml_scalar "${cfg_file}" "qualityGuard" "requestRetry" "autoDisable" "false"
+                        cmd_restart
+                        ok "requestRetry 已关闭"
+                    fi
+                else
+                    update_nested_yaml_scalar "${cfg_file}" "qualityGuard" "requestRetry" "enabled" "true"
+                    if prompt_yn "是否在首次命中丢推理/严重降速时自动禁用问题账号 (autoDisable)？" "N"; then
+                        update_nested_yaml_scalar "${cfg_file}" "qualityGuard" "requestRetry" "autoDisable" "true"
+                    else
+                        update_nested_yaml_scalar "${cfg_file}" "qualityGuard" "requestRetry" "autoDisable" "false"
+                    fi
+                    cmd_restart
+                    ok "requestRetry 已开启并生效"
+                fi
+                ;;
+            3)
+                if csv_has_item "${profiles}" "warp"; then
+                    if prompt_yn "是否停止并关闭 Cloudflare WARP 容器出口代理？" "Y"; then
+                        local np
+                        np="$(csv_remove_item "${profiles}" "warp")"
+                        update_env_profiles "${env_file}" "${np}"
+                        docker rm -f "${WARP_CONTAINER_NAME}" >/dev/null 2>&1 || true
+                        ok "WARP 容器已停止移除（请记得在 Web 后台移除 socks5://warp:1080 出口节点）。"
+                    fi
+                else
+                    ensure_compose_has_uncommented_warp
+                    local np
+                    np="$(csv_add_item "${profiles}" "warp")"
+                    update_env_profiles "${env_file}" "${np}"
+                    compose_cmd up -d
+                    ok "WARP 容器已启动！请在 Web 后台「出口代理」中添加节点: socks5://warp:1080"
+                fi
+                ;;
+            4)
+                echo -e "说明: 若前面套了 Nginx / Caddy 反代，请填入反代 IP 或 Docker 网段 (逗号分隔，例如 127.0.0.1, 172.16.0.0/12)。"
+                echo -e "      留空则清空为 []；严禁填 0.0.0.0/0。"
+                local tp_input=""
+                prompt_read "请输入可信反向代理列表 (留空重置为 [])" "" tp_input
+                if update_trusted_proxies_yaml "${cfg_file}" "${tp_input}"; then
+                    cmd_restart
+                    ok "server.trustedProxies 已更新"
+                fi
+                ;;
+            5)
+                if [[ "${rs_driver}" == "redis" ]]; then
+                    if prompt_yn "当前使用 Redis，是否切回单机内存模式 (memory)？" "Y"; then
+                        update_single_yaml_scalar "${cfg_file}" "runtimeStore" "driver" "memory"
+                        cmd_restart
+                        ok "runtimeStore 已切回 memory"
+                    fi
+                else
+                    local r_addr="" r_pass="" r_tls="false"
+                    prompt_read "请输入 Redis 地址 (host:port)" "127.0.0.1:6379" r_addr
+                    prompt_read "请输入 Redis 密码 (无密码直接回车)" "" r_pass
+                    if prompt_yn "Redis 是否启用了 TLS？" "N"; then
+                        r_tls="true"
+                    fi
+                    update_single_yaml_scalar "${cfg_file}" "runtimeStore" "driver" "redis"
+                    update_nested_yaml_scalar "${cfg_file}" "runtimeStore" "redis" "address" "\"$(yaml_escape_dq "${r_addr}")\""
+                    update_nested_yaml_scalar "${cfg_file}" "runtimeStore" "redis" "password" "\"$(yaml_escape_dq "${r_pass}")\""
+                    update_nested_yaml_scalar "${cfg_file}" "runtimeStore" "redis" "tls" "${r_tls}"
+                    cmd_restart
+                    ok "runtimeStore 已切换至 Redis (${r_addr})"
+                fi
+                ;;
+            6)
+                local next_sw="true"
+                [[ "${sw_val}" == "true" ]] && next_sw="false"
+                update_single_yaml_scalar "${cfg_file}" "server" "swaggerEnabled" "${next_sw}"
+                cmd_restart
+                ok "server.swaggerEnabled 已切换为 ${next_sw}"
+                ;;
+            0|"")
+                return 0
+                ;;
+            *)
+                warn "无效选项: ${pick}"
+                ;;
+        esac
+    done
+}
+
 # ----------------------------- 核心流程 1: 安装向导 ---------------------------
 run_install_wizard() {
     require_root
     load_meta
-    section "grok2api 一键安装向导 (Go + React 容器版)"
+    section "grok2api 一键安装向导 (基础版 + 可选扩展增强)"
     check_arch
 
     # 1. 网络区域选择
@@ -780,11 +1467,12 @@ run_install_wizard() {
     local cfg_file="${INSTALL_DIR}/config.yaml"
     local compose_file="${INSTALL_DIR}/docker-compose.yml"
 
-    local prev_port prev_img prev_tz prev_db
+    local prev_port prev_img prev_tz prev_db prev_profiles
     prev_port="$(extract_env_field "${env_file}" "GROK2API_PORT")"
     prev_img="$(extract_env_field "${env_file}" "GROK2API_IMAGE")"
     prev_tz="$(extract_env_field "${env_file}" "TZ")"
     prev_db="$(extract_env_field "${env_file}" "GROK2API_DATABASE_URL")"
+    prev_profiles="$(extract_env_field "${env_file}" "COMPOSE_PROFILES")"
 
     # 4. 监听端口
     local port_val=""
@@ -842,7 +1530,38 @@ run_install_wizard() {
         secure_cookies="true"
     fi
 
-    # 7. 密钥与初始管理员幂等处理
+    # 7. 可选增强组件 (在基础版之上按需开启)
+    echo -e "\n--- 可选增强组件 (安装后也可随时用 grok2api addons 开启/关闭) ---"
+    local prev_qg prev_rr prev_rr_auto
+    prev_qg="$(extract_yaml_field "${cfg_file}" "qualityGuard" "enabled")"
+    prev_rr="$(extract_yaml_sub_field "${cfg_file}" "qualityGuard" "requestRetry" "enabled")"
+    prev_rr_auto="$(extract_yaml_sub_field "${cfg_file}" "qualityGuard" "requestRetry" "autoDisable")"
+
+    local qg_enabled="false"
+    local rr_enabled="${prev_rr:-false}"
+    local rr_autodisable="${prev_rr_auto:-false}"
+    local profiles_val="${prev_profiles}"
+
+    local default_qg_yn="Y"
+    [[ "${ENABLE_QUALITY_GUARD:-}" == "0" ]] && default_qg_yn="N"
+    if [[ -n "${prev_qg}" ]]; then
+        [[ "${prev_qg}" == "true" ]] && default_qg_yn="Y" || default_qg_yn="N"
+    fi
+
+    if prompt_yn "是否开启 Quality Guard 出口质量守卫 (启动 quality-guard profile 在后台显示实时状态)？" "${default_qg_yn}"; then
+        qg_enabled="true"
+        profiles_val="$(csv_add_item "${profiles_val}" "quality-guard")"
+        if prompt_yn "是否同步开启思考模型防降智/丢推理自动换号重试 (qualityGuard.requestRetry)？" "$( [[ "${rr_enabled}" == "true" ]] && echo "Y" || echo "Y" )"; then
+            rr_enabled="true"
+        else
+            rr_enabled="false"
+        fi
+    else
+        qg_enabled="false"
+        profiles_val="$(csv_remove_item "${profiles_val}" "quality-guard")"
+    fi
+
+    # 8. 密钥与初始管理员幂等处理
     local jwt_secret=""
     local cred_key=""
     local admin_user="admin"
@@ -895,30 +1614,46 @@ run_install_wizard() {
         fi
     fi
 
-    # 8. 获取模板并渲染文件
+    # 9. 获取模板并渲染文件
     section "生成编排与安全配置文件"
     fetch_or_fallback "${COMPOSE_RAW_URL}" "${compose_file}" write_fallback_compose
     chmod 0644 "${compose_file}"
+
+    if [[ "${qg_enabled}" == "true" ]]; then
+        ensure_compose_has_quality_guard
+        if ! ensure_quality_guard_build_files; then
+            warn "Quality Guard 构建文件未能下载，本次先降级启动基础版服务，稍后可通过 grok2api addons 重新开启。"
+            qg_enabled="false"
+            profiles_val="$(csv_remove_item "${profiles_val}" "quality-guard")"
+        fi
+    fi
 
     TMP_DIR="${TMP_DIR:-$(mktemp -d)}"
     local cfg_tpl="${TMP_DIR}/config.example.yaml"
     fetch_or_fallback "${CONFIG_EXAMPLE_RAW_URL}" "${cfg_tpl}" write_fallback_config_example
 
-    render_config_yaml "${cfg_tpl}" "${cfg_file}" "${jwt_secret}" "${cred_key}" "${admin_user}" "${admin_pass}" "${secure_cookies}"
-    write_env_file "${env_file}" "${port_val}" "${image_val}" "${tz_val}" "${db_url}"
+    render_config_yaml "${cfg_tpl}" "${cfg_file}" "${jwt_secret}" "${cred_key}" "${admin_user}" "${admin_pass}" "${secure_cookies}" "${qg_enabled}" "${rr_enabled}" "${rr_autodisable}"
+    write_env_file "${env_file}" "${port_val}" "${image_val}" "${tz_val}" "${db_url}" "${profiles_val}"
     save_meta
     ok "配置文件已生成: ${cfg_file} (权限 0640) 与 ${env_file} (权限 0600)"
 
-    # 9. 拉取镜像并启动容器
-    section "拉取容器镜像并启动服务"
-    compose_cmd pull
-    compose_cmd up -d
+    # 10. 拉取镜像并启动容器
+    section "拉取/构建容器镜像并启动服务"
+    compose_cmd pull "${CONTAINER_NAME}"
+    if csv_has_item "${profiles_val}" "quality-guard"; then
+        if docker inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
+            compose_cmd restart "${CONTAINER_NAME}" || true
+        fi
+        compose_cmd up -d --build
+    else
+        compose_cmd up -d
+    fi
 
-    # 10. 注册全局 CLI 与防火墙检测
+    # 11. 注册全局 CLI 与防火墙检测
     register_cli
     check_firewall_hint "${port_val}"
 
-    # 11. 健康检查与交付输出
+    # 12. 健康检查与交付输出
     local healthy="0"
     if wait_for_healthy "${port_val}"; then
         healthy="1"
@@ -948,7 +1683,8 @@ run_install_wizard() {
     echo -e "  ------------------------------------------------------------"
     echo -e "  安装工作目录   : ${INSTALL_DIR}"
     echo -e "  存储驱动模式   : $( [[ -n "${db_url}" ]] && echo "PostgreSQL (外部库)" || echo "SQLite (Docker 卷 grok2api-data)" )"
-    echo -e "  日常运维命令   : 任意目录输入 ${CYAN}${BOLD}grok2api${NC} 打开管理菜单"
+    echo -e "  已启用扩展容器 : ${profiles_val:-无 (纯基础版)}"
+    echo -e "  日常运维命令   : 任意目录输入 ${CYAN}${BOLD}grok2api${NC} 打开面板 (扩展开关: ${CYAN}grok2api addons${NC})"
     echo -e "${CYAN}${BOLD}============================================================${NC}\n"
 }
 
@@ -966,11 +1702,14 @@ cmd_status() {
     ensure_installed
     section "grok2api 服务状态摘要"
 
-    local port img db_url secure_val server_ip
+    local port img db_url secure_val profiles qg_cfg rr_cfg server_ip
     port="$(extract_env_field "${INSTALL_DIR}/.env" "GROK2API_PORT")"
     img="$(extract_env_field "${INSTALL_DIR}/.env" "GROK2API_IMAGE")"
     db_url="$(extract_env_field "${INSTALL_DIR}/.env" "GROK2API_DATABASE_URL")"
+    profiles="$(extract_env_field "${INSTALL_DIR}/.env" "COMPOSE_PROFILES")"
     secure_val="$(extract_yaml_field "${INSTALL_DIR}/config.yaml" "auth" "secureCookies")"
+    qg_cfg="$(extract_yaml_field "${INSTALL_DIR}/config.yaml" "qualityGuard" "enabled")"
+    rr_cfg="$(extract_yaml_sub_field "${INSTALL_DIR}/config.yaml" "qualityGuard" "requestRetry" "enabled")"
     server_ip="$(detect_server_ip)"
 
     compose_cmd ps || true
@@ -981,21 +1720,33 @@ cmd_status() {
     echo -e "  访问地址       : ${CYAN}http://${server_ip}:${port:-8000}${NC}"
     echo -e "  数据库模式     : $( [[ -n "${db_url}" ]] && echo "PostgreSQL" || echo "SQLite (内置卷)" )"
     echo -e "  secureCookies  : ${secure_val:-false}"
+    echo -e "  Quality Guard  : ${qg_cfg:-false} (激活 Profiles: ${profiles:-无})"
+    echo -e "  requestRetry   : ${rr_cfg:-false}"
 }
 
 cmd_update() {
     require_root
     ensure_installed
-    section "更新 grok2api 至最新容器镜像"
+    section "更新 grok2api 与已启用扩展组件至最新版本"
 
     local backup_cfg="${INSTALL_DIR}/config.yaml.bak.$(date +%Y%m%d%H%M%S)"
     cp -a "${INSTALL_DIR}/config.yaml" "${backup_cfg}"
     chmod 0600 "${backup_cfg}"
     info "更新前已备份配置文件: ${backup_cfg}"
 
-    info "正在拉取最新镜像 (全程保留现有密钥与数据卷)..."
-    compose_cmd pull
-    compose_cmd up -d
+    local profiles
+    profiles="$(extract_env_field "${INSTALL_DIR}/.env" "COMPOSE_PROFILES")"
+
+    info "正在拉取最新主程序镜像 (全程保留现有密钥与数据卷)..."
+    compose_cmd pull "${CONTAINER_NAME}"
+
+    if csv_has_item "${profiles}" "quality-guard"; then
+        info "同步更新 tools/egress-quality-guard 脚本并重新构建 Sidecar..."
+        ensure_quality_guard_build_files || true
+        compose_cmd up -d --build
+    else
+        compose_cmd up -d
+    fi
 
     info "清理已淘汰的悬空旧镜像..."
     docker image prune -f >/dev/null 2>&1 || true
@@ -1009,7 +1760,13 @@ cmd_update() {
 cmd_start() {
     require_root
     ensure_installed
-    compose_cmd up -d
+    local profiles
+    profiles="$(extract_env_field "${INSTALL_DIR}/.env" "COMPOSE_PROFILES")"
+    if csv_has_item "${profiles}" "quality-guard"; then
+        compose_cmd up -d --build
+    else
+        compose_cmd up -d
+    fi
     local port
     port="$(extract_env_field "${INSTALL_DIR}/.env" "GROK2API_PORT")"
     wait_for_healthy "${port:-8000}"
@@ -1019,7 +1776,7 @@ cmd_stop() {
     require_root
     ensure_installed
     compose_cmd stop
-    ok "grok2api 服务已停止"
+    ok "grok2api 及已启用的附属容器已停止"
 }
 
 cmd_restart() {
@@ -1034,8 +1791,8 @@ cmd_restart() {
 cmd_logs() {
     require_root
     ensure_installed
-    info "正在输出实时日志 (按 Ctrl+C 退出查看，不会停止服务)..."
-    compose_cmd logs -f --tail=100 "${CONTAINER_NAME}"
+    info "正在输出实时日志 (包含主程序及已开启的 Sidecar，按 Ctrl+C 退出查看)..."
+    compose_cmd logs -f --tail=100
 }
 
 cmd_backup() {
@@ -1075,25 +1832,27 @@ cmd_backup() {
 cmd_config_menu() {
     require_root
     ensure_installed
-    section "修改常用配置"
+    section "修改基础运行参数"
 
     local env_file="${INSTALL_DIR}/.env"
     local cfg_file="${INSTALL_DIR}/config.yaml"
-    local cur_port cur_img cur_tz cur_db cur_secure
+    local cur_port cur_img cur_tz cur_db cur_profiles cur_secure
     cur_port="$(extract_env_field "${env_file}" "GROK2API_PORT")"
     cur_img="$(extract_env_field "${env_file}" "GROK2API_IMAGE")"
     cur_tz="$(extract_env_field "${env_file}" "TZ")"
     cur_db="$(extract_env_field "${env_file}" "GROK2API_DATABASE_URL")"
+    cur_profiles="$(extract_env_field "${env_file}" "COMPOSE_PROFILES")"
     cur_secure="$(extract_yaml_field "${cfg_file}" "auth" "secureCookies")"
 
     echo -e "  ${CYAN}1)${NC} 修改宿主机监听端口 (当前: ${cur_port:-8000})"
     echo -e "  ${CYAN}2)${NC} 修改容器镜像源地址 (当前: ${cur_img:-${DEFAULT_IMAGE}})"
-    echo -e "  ${CYAN}3)${NC} 切换 HTTPS secureCookies (当前: ${cur_secure:-false})"
-    echo -e "  ${CYAN}4)${NC} 使用编辑器手动修改 config.yaml"
+    echo -e "  ${CYAN}3)${NC} 修改 GitHub Raw 加速前缀 (当前: ${GH_PROXY_PREFIX:-直连})"
+    echo -e "  ${CYAN}4)${NC} 切换 HTTPS secureCookies (当前: ${cur_secure:-false})"
+    echo -e "  ${CYAN}5)${NC} 使用编辑器手动修改 config.yaml"
     echo -e "  ${CYAN}0)${NC} 返回上级"
 
     local sub=""
-    prompt_read "请选择操作 [0-4]" "0" sub
+    prompt_read "请选择操作 [0-5]" "0" sub
     case "${sub}" in
         1)
             local new_port=""
@@ -1106,7 +1865,7 @@ cmd_config_menu() {
                 err "端口 ${new_port} 已被其他进程占用。"
                 return 1
             fi
-            write_env_file "${env_file}" "${new_port}" "${cur_img:-${DEFAULT_IMAGE}}" "${cur_tz:-Asia/Shanghai}" "${cur_db}"
+            write_env_file "${env_file}" "${new_port}" "${cur_img:-${DEFAULT_IMAGE}}" "${cur_tz:-Asia/Shanghai}" "${cur_db}" "${cur_profiles}"
             compose_cmd up -d
             check_firewall_hint "${new_port}"
             wait_for_healthy "${new_port}"
@@ -1115,21 +1874,29 @@ cmd_config_menu() {
         2)
             local new_img=""
             prompt_read "请输入容器镜像地址" "${cur_img:-${DEFAULT_IMAGE}}" new_img
-            write_env_file "${env_file}" "${cur_port:-8000}" "${new_img}" "${cur_tz:-Asia/Shanghai}" "${cur_db}"
-            compose_cmd pull
+            write_env_file "${env_file}" "${cur_port:-8000}" "${new_img}" "${cur_tz:-Asia/Shanghai}" "${cur_db}" "${cur_profiles}"
+            compose_cmd pull "${CONTAINER_NAME}"
             compose_cmd up -d
             wait_for_healthy "${cur_port:-8000}"
             ok "容器镜像源已更新为 ${new_img}"
             ;;
         3)
+            local new_gh=""
+            prompt_read "请输入 GitHub Raw 加速前缀 (留空切回直连，例如 https://ghfast.top/)" "${GH_PROXY_PREFIX}" new_gh
+            GH_PROXY_PREFIX="$(normalize_prefix "${new_gh}")"
+            [[ -n "${GH_PROXY_PREFIX}" ]] && CN_MODE="1"
+            save_meta
+            ok "GitHub 加速前缀已保存: ${GH_PROXY_PREFIX:-直连}"
+            ;;
+        4)
             local next_secure="true"
             [[ "${cur_secure}" == "true" ]] && next_secure="false"
-            update_single_yaml_bool "${cfg_file}" "auth" "secureCookies" "${next_secure}"
+            update_single_yaml_scalar "${cfg_file}" "auth" "secureCookies" "${next_secure}"
             compose_cmd restart
             wait_for_healthy "${cur_port:-8000}"
             ok "auth.secureCookies 已切换为 ${next_secure}"
             ;;
-        4)
+        5)
             local editor="${EDITOR:-}"
             if [[ -z "${editor}" ]]; then
                 if command -v nano >/dev/null 2>&1; then
@@ -1143,7 +1910,7 @@ cmd_config_menu() {
             fi
             "${editor}" "${cfg_file}"
             apply_config_permissions "${cfg_file}"
-            if prompt_yn "配置文件已保存，是否立即重启容器使配置生效？" "Y"; then
+            if prompt_yn "配置文件已保存，是否立即重启服务使配置生效？" "Y"; then
                 cmd_restart
             fi
             ;;
@@ -1170,8 +1937,9 @@ cmd_uninstall() {
             if [[ -f "${INSTALL_DIR}/docker-compose.yml" ]]; then
                 compose_cmd down || true
             fi
+            docker rm -f "${QG_CONTAINER_NAME}" "${WARP_CONTAINER_NAME}" >/dev/null 2>&1 || true
             rm -f "${CLI_BIN}"
-            ok "已移除 grok2api 容器与全局命令。配置与数据卷仍保留在 ${INSTALL_DIR}。"
+            ok "已移除 grok2api 相关容器与全局命令。配置与数据卷仍保留在 ${INSTALL_DIR}。"
             ;;
         2)
             local confirm_word=""
@@ -1183,6 +1951,7 @@ cmd_uninstall() {
             if [[ -f "${INSTALL_DIR}/docker-compose.yml" ]]; then
                 compose_cmd down -v || true
             fi
+            docker rm -f "${QG_CONTAINER_NAME}" "${WARP_CONTAINER_NAME}" >/dev/null 2>&1 || true
             if [[ -n "${INSTALL_DIR}" && "${INSTALL_DIR}" != "/" && "${INSTALL_DIR}" != "/opt" && "${INSTALL_DIR}" != "/root" ]]; then
                 rm -rf "${INSTALL_DIR}"
             fi
@@ -1201,38 +1970,43 @@ show_panel() {
     while true; do
         load_meta
         echo -e "\n${CYAN}${BOLD}============================================================${NC}"
-        echo -e "${CYAN}${BOLD}  grok2api Linux 运维管理面板${NC}"
+        echo -e "${CYAN}${BOLD}  grok2api Linux 运维管理面板 v2${NC}"
         echo -e "${CYAN}${BOLD}============================================================${NC}"
 
         if [[ -f "${INSTALL_DIR}/docker-compose.yml" ]]; then
-            local c_state port_show
+            local c_state port_show profiles_show
             c_state="$(docker inspect -f '{{.State.Status}}' "${CONTAINER_NAME}" 2>/dev/null || echo "未创建")"
             port_show="$(extract_env_field "${INSTALL_DIR}/.env" "GROK2API_PORT")"
-            echo -e "  当前状态: ${GREEN}${c_state}${NC}  |  端口: ${CYAN}${port_show:-8000}${NC}  |  目录: ${INSTALL_DIR}"
+            profiles_show="$(extract_env_field "${INSTALL_DIR}/.env" "COMPOSE_PROFILES")"
+            echo -e "  主容器: ${GREEN}${c_state}${NC} | 端口: ${CYAN}${port_show:-8000}${NC} | 扩展: ${CYAN}${profiles_show:-无}${NC}"
+            echo -e "  目录  : ${INSTALL_DIR}"
         else
             echo -e "  当前状态: ${YELLOW}尚未安装${NC}"
         fi
 
         echo -e "  ------------------------------------------------------------"
-        echo -e "  ${CYAN}1)${NC} 查看运行状态与访问地址 (status)"
-        echo -e "  ${CYAN}2)${NC} 更新至最新镜像版本     (update)"
-        echo -e "  ${CYAN}3)${NC} 重启服务               (restart)"
-        echo -e "  ${CYAN}4)${NC} 启动 / 停止服务        (start / stop)"
-        echo -e "  ${CYAN}5)${NC} 查看实时运行日志       (logs)"
-        echo -e "  ${CYAN}6)${NC} 修改常用配置           (config)"
-        echo -e "  ${CYAN}7)${NC} 一键备份配置与数据     (backup)"
-        echo -e "  ${CYAN}8)${NC} 重新运行安装/重配向导  (install)"
-        echo -e "  ${CYAN}9)${NC} 卸载服务               (uninstall)"
+        echo -e "  ${CYAN}1)${NC} 查看运行状态与访问地址          (status)"
+        echo -e "  ${CYAN}2)${NC} 扩展组件与高级功能开关          (addons: QualityGuard / WARP / 重试 / 反代)"
+        echo -e "  ${CYAN}3)${NC} 更新镜像与扩展组件版本          (update)"
+        echo -e "  ${CYAN}4)${NC} 重启服务                        (restart)"
+        echo -e "  ${CYAN}5)${NC} 启动 / 停止服务                 (start / stop)"
+        echo -e "  ${CYAN}6)${NC} 查看实时运行日志                (logs)"
+        echo -e "  ${CYAN}7)${NC} 修改基础参数 (端口/镜像/HTTPS)  (config)"
+        echo -e "  ${CYAN}8)${NC} 一键备份配置与数据              (backup)"
+        echo -e "  ${CYAN}9)${NC} 更新本运维脚本自身              (self-update)"
+        echo -e "  ${CYAN}10)${NC} 重新运行完整安装向导           (install)"
+        echo -e "  ${CYAN}11)${NC} 卸载服务                       (uninstall)"
         echo -e "  ${CYAN}0)${NC} 退出面板"
         echo -e "${CYAN}${BOLD}============================================================${NC}"
 
         local choice=""
-        prompt_read "请输入选项编号 [0-9]" "0" choice
+        prompt_read "请输入选项编号 [0-11]" "0" choice
         case "${choice}" in
             1) cmd_status ;;
-            2) cmd_update ;;
-            3) cmd_restart ;;
-            4)
+            2) cmd_addons ;;
+            3) cmd_update ;;
+            4) cmd_restart ;;
+            5)
                 local st=""
                 st="$(docker inspect -f '{{.State.Running}}' "${CONTAINER_NAME}" 2>/dev/null || echo "false")"
                 if [[ "${st}" == "true" ]]; then
@@ -1241,11 +2015,12 @@ show_panel() {
                     cmd_start
                 fi
                 ;;
-            5) cmd_logs || true ;;
-            6) cmd_config_menu ;;
-            7) cmd_backup ;;
-            8) run_install_wizard ;;
-            9)
+            6) cmd_logs || true ;;
+            7) cmd_config_menu ;;
+            8) cmd_backup ;;
+            9) cmd_self_update ;;
+            10) run_install_wizard ;;
+            11)
                 cmd_uninstall
                 if [[ ! -f "${CLI_BIN}" ]]; then
                     exit 0
@@ -1266,26 +2041,29 @@ print_help() {
 用法: grok2api [命令]  或  sudo bash install.sh [命令]
 
 可用命令:
-  (无参数)    首次运行时进入安装向导；已安装时打开交互式运维面板
-  install     运行交互式安装/重新配置向导 (保留已有加密密钥)
-  status      查看容器运行状态、监听端口与访问地址
-  update      备份配置并拉取最新镜像滚动升级
-  start       启动服务
-  stop        停止服务
-  restart     重启服务并执行健康探活
-  logs        实时查看容器日志 (Ctrl+C 退出)
-  config      修改端口、镜像源、secureCookies 或编辑 config.yaml
-  backup      将配置文件与容器数据库打包备份至 backups/ 目录
-  uninstall   停止并卸载服务 (支持保留数据或彻底清除)
-  help        显示本帮助说明
+  (无参数)              首次运行时进入安装向导；已安装时打开交互式运维面板
+  install               运行交互式安装/重新配置向导 (保留已有加密密钥)
+  addons                打开扩展组件中心 (一键开关 Quality Guard / requestRetry / WARP / 反代等)
+  enable-quality-guard  在现有基础版上一键开启 qualityGuard 配置并构建启动 quality-guard Sidecar
+  disable-quality-guard 关闭 qualityGuard 及 Sidecar 容器
+  status                查看容器运行状态、监听端口、扩展组件与访问地址
+  update                备份配置并更新主镜像及已启用的 Sidecar
+  self-update           从 GitHub 更新 /usr/local/bin/grok2api 脚本自身
+  start / stop / restart启动 / 停止 / 重启服务
+  logs                  实时查看主容器与 Sidecar 日志 (Ctrl+C 退出)
+  config                修改端口、镜像源、GitHub 加速前缀、secureCookies 或编辑 config.yaml
+  backup                将配置文件与容器数据库打包备份至 backups/ 目录
+  uninstall             停止并卸载服务 (支持保留数据或彻底清除)
+  help                  显示本帮助说明
 
 环境变量 (支持无人值守安装，如 NON_INTERACTIVE=1 PORT=8000 bash install.sh install):
-  NON_INTERACTIVE=1    全程使用默认值静默安装
-  INSTALL_DIR          指定安装目录 (默认: /opt/grok2api)
-  PORT                 指定宿主机端口 (默认: 8000)
-  ADMIN_USER           指定初始管理员账号 (默认: admin)
-  ADMIN_PASS           指定初始管理员密码 (留空则随机生成 16 位强密码)
-  GROK2API_IMAGE       指定容器镜像地址 (默认: ghcr.io/chenyme/grok2api:latest)
+  NON_INTERACTIVE=1      全程使用默认值静默安装
+  ENABLE_QUALITY_GUARD   设为 1 (默认) 自动启用 Quality Guard，设为 0 仅装基础版
+  INSTALL_DIR            指定安装目录 (默认: /opt/grok2api)
+  PORT                   指定宿主机端口 (默认: 8000)
+  ADMIN_USER             指定初始管理员账号 (默认: admin)
+  ADMIN_PASS             指定初始管理员密码 (留空则随机生成 16 位强密码)
+  GROK2API_IMAGE         指定容器镜像地址 (默认: ghcr.io/chenyme/grok2api:latest)
 EOF
 }
 
@@ -1307,9 +2085,19 @@ main() {
             fi
             ;;
         install)   run_install_wizard ;;
+        addons|addon|extras) cmd_addons ;;
+        enable-quality-guard)
+            require_root
+            enable_quality_guard_action "1"
+            ;;
+        disable-quality-guard)
+            require_root
+            disable_quality_guard_action
+            ;;
         menu|panel) show_panel ;;
         status)    cmd_status ;;
         update|upgrade) cmd_update ;;
+        self-update) cmd_self_update ;;
         start)     cmd_start ;;
         stop)      cmd_stop ;;
         restart)   cmd_restart ;;
