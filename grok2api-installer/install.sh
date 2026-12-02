@@ -1,3 +1,4 @@
+Attempting to perform the InitializeDefaultDrives operation on the 'FileSystem' provider failed.
 #!/usr/bin/env bash
 # ==============================================================================
 # grok2api Linux 交互式一键安装与日常运维脚本 v2 (Bash + Docker Compose + 扩展组件)
@@ -13,6 +14,7 @@
 #      • qualityGuard + quality-guard Sidecar (自动补齐构建文件并开启后台实时出口质量监控)
 #      • qualityGuard.requestRetry (思考模型丢推理/降智自动拦截与换号重试)
 #      • Cloudflare WARP 本地 SOCKS5 落地容器 (warp profile -> socks5://warp:1080)
+#      • Cloudflare Clearance 自动求解 (flaresolverr profile -> http://flaresolverr:8191)
 #      • server.trustedProxies (Nginx/Caddy 反代真实客户端 IP 透传，自动拦截 0.0.0.0/0)
 #      • runtimeStore Redis 切换 & Swagger 接口文档开关
 #   6. 全局 grok2api 命令: 支持 status/update/addons/enable-quality-guard/self-update/backup 等子命令
@@ -54,6 +56,7 @@ CLI_BIN="/usr/local/bin/grok2api"
 CONTAINER_NAME="grok2api"
 QG_CONTAINER_NAME="grok2api-egress-quality-guard"
 WARP_CONTAINER_NAME="warp"
+FLARESOLVERR_CONTAINER_NAME="flaresolverr"
 CONTAINER_UID="10001"
 CONTAINER_GID="10001"
 
@@ -457,6 +460,18 @@ services:
   #     - WARP_SLEEP=2
   #   cap_add:
   #     - NET_ADMIN
+
+  # ================================ CLOUDFLARE CLEARANCE ================================
+  # FlareSolverr 仅在启用 flaresolverr profile 后启动。Grok2API 后台中将 Clearance 地址设为
+  # http://flaresolverr:8191，并选择 flaresolverr 或 on_demand 模式后才会使用它。
+  flaresolverr:
+    container_name: flaresolverr
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    profiles: ["flaresolverr"]
+    environment:
+      LOG_LEVEL: info
+      TZ: "${TZ:-Asia/Shanghai}"
+    restart: unless-stopped
 
   # ================================ EGRESS QUALITY GUARD ================================
   egress-quality-guard:
@@ -1038,6 +1053,11 @@ ensure_compose_has_quality_guard() {
         info "当前 docker-compose.yml 缺少 egress-quality-guard 服务定义，正在自动升级编排文件..."
         fetch_or_fallback "${COMPOSE_RAW_URL}" "${compose_file}" write_fallback_compose
         chmod 0644 "${compose_file}"
+        local profiles
+        profiles="$(extract_env_field "${INSTALL_DIR}/.env" "COMPOSE_PROFILES")"
+        if csv_has_item "${profiles}" "flaresolverr"; then
+            ensure_compose_has_flaresolverr
+        fi
     fi
 }
 
@@ -1094,6 +1114,47 @@ ensure_compose_has_uncommented_warp() {
     mv -f "${tmp_c}" "${compose_file}"
     chmod 0644 "${compose_file}"
     ok "已在 docker-compose.yml 中激活 warp (profiles: [\"warp\"]) 服务定义"
+}
+
+ensure_compose_has_flaresolverr() {
+    local compose_file="${INSTALL_DIR}/docker-compose.yml"
+    if grep -Eq '^[[:space:]]{2}flaresolverr:' "${compose_file}" 2>/dev/null; then
+        return 0
+    fi
+    if ! grep -Eq '^services:[[:space:]]*$' "${compose_file}" 2>/dev/null; then
+        err "无法在 ${compose_file} 中定位 Compose services 节点，未能补齐 FlareSolverr。"
+        return 1
+    fi
+
+    info "当前 docker-compose.yml 缺少 FlareSolverr 服务定义，正在补齐 flaresolverr profile..."
+    TMP_DIR="${TMP_DIR:-$(mktemp -d)}"
+    local tmp_c="${TMP_DIR}/compose.flaresolverr.yml"
+    awk '
+        function print_flaresolverr() {
+            print "  flaresolverr:"
+            print "    container_name: flaresolverr"
+            print "    image: ghcr.io/flaresolverr/flaresolverr:latest"
+            print "    profiles: [\"flaresolverr\"]"
+            print "    environment:"
+            print "      LOG_LEVEL: info"
+            print "      TZ: \"${TZ:-Asia/Shanghai}\""
+            print "    restart: unless-stopped"
+            print ""
+        }
+        /^services:/ { in_services = 1 }
+        in_services == 1 && /^[^[:space:]][^:]*:/ && $0 !~ /^services:/ && inserted == 0 {
+            print_flaresolverr()
+            inserted = 1
+        }
+        { print $0 }
+        END {
+            if (in_services == 1 && inserted == 0) print_flaresolverr()
+        }
+    ' "${compose_file}" > "${tmp_c}"
+
+    mv -f "${tmp_c}" "${compose_file}"
+    chmod 0644 "${compose_file}"
+    ok "已在 docker-compose.yml 中补齐 flaresolverr (profiles: [\"flaresolverr\"]) 服务定义"
 }
 
 # ----------------------------- 服务控制与健康探活 -----------------------------
@@ -1348,10 +1409,11 @@ cmd_addons() {
         ensure_quality_guard_section_in_yaml "${cfg_file}"
         ensure_runtime_store_section_in_yaml "${cfg_file}"
 
-        local profiles qg_cfg qg_running rr_cfg rr_auto tp_val rs_driver sw_val db_url sec_val
+        local profiles qg_cfg qg_running clearance_running rr_cfg rr_auto tp_val rs_driver sw_val db_url sec_val
         profiles="$(extract_env_field "${env_file}" "COMPOSE_PROFILES")"
         qg_cfg="$(extract_yaml_field "${cfg_file}" "qualityGuard" "enabled")"
         qg_running="$(docker inspect -f '{{.State.Running}}' "${QG_CONTAINER_NAME}" 2>/dev/null || echo "false")"
+        clearance_running="$(docker inspect -f '{{.State.Running}}' "${FLARESOLVERR_CONTAINER_NAME}" 2>/dev/null || echo "false")"
         rr_cfg="$(extract_yaml_sub_field "${cfg_file}" "qualityGuard" "requestRetry" "enabled")"
         rr_auto="$(extract_yaml_sub_field "${cfg_file}" "qualityGuard" "requestRetry" "autoDisable")"
         tp_val="$(extract_yaml_field "${cfg_file}" "server" "trustedProxies")"
@@ -1379,6 +1441,13 @@ cmd_addons() {
             warp_badge="${GREEN}已开启 (socks5://warp:1080)${NC}"
         fi
 
+        local clearance_badge="${YELLOW}未启用${NC}"
+        if csv_has_item "${profiles}" "flaresolverr" && [[ "${clearance_running}" == "true" ]]; then
+            clearance_badge="${GREEN}已开启 (http://flaresolverr:8191)${NC}"
+        elif csv_has_item "${profiles}" "flaresolverr"; then
+            clearance_badge="${YELLOW}已配置但容器未运行${NC}"
+        fi
+
         local pg_badge="${YELLOW}未启用 (当前 SQLite)${NC}"
         if [[ -n "${db_url}" ]]; then
             pg_badge="${GREEN}已开启 (PostgreSQL)${NC}"
@@ -1393,11 +1462,12 @@ cmd_addons() {
         echo -e "  ${CYAN}6)${NC} Swagger 在线调试文档开关 (server.swaggerEnabled)  [当前: ${CYAN}${sw_val:-false}${NC}]"
         echo -e "  ${CYAN}7)${NC} 外部 PostgreSQL 数据库 (GROK2API_DATABASE_URL)    [${pg_badge}]"
         echo -e "  ${CYAN}8)${NC} HTTPS 反代登录 Cookie 保护 (auth.secureCookies)   [当前: ${CYAN}${sec_val:-false}${NC}]"
+        echo -e "  ${CYAN}9)${NC} Cloudflare Clearance 自动求解 (FlareSolverr)     [${clearance_badge}]"
         echo -e "  ${CYAN}0)${NC} 返回上级菜单"
         echo -e "${CYAN}${BOLD}============================================================${NC}"
 
         local pick=""
-        prompt_read "请选择要开启/调整的功能项 [0-8]" "0" pick
+        prompt_read "请选择要开启/调整的功能项 [0-9]" "0" pick
         case "${pick}" in
             1)
                 if [[ "${qg_cfg}" == "true" ]] && csv_has_item "${profiles}" "quality-guard"; then
@@ -1520,6 +1590,31 @@ cmd_addons() {
                 update_single_yaml_scalar "${cfg_file}" "auth" "secureCookies" "${next_sec}"
                 cmd_restart
                 ok "auth.secureCookies 已切换为 ${next_sec}"
+                ;;
+            9)
+                if csv_has_item "${profiles}" "flaresolverr"; then
+                    if prompt_yn "是否停止并关闭 FlareSolverr？已有的 cf_clearance Cookie 不会被脚本读取或删除。" "Y"; then
+                        local np
+                        np="$(csv_remove_item "${profiles}" "flaresolverr")"
+                        update_env_profiles "${env_file}" "${np}"
+                        docker rm -f "${FLARESOLVERR_CONTAINER_NAME}" >/dev/null 2>&1 || true
+                        ok "FlareSolverr 已停止。"
+                    fi
+                else
+                    ensure_compose_has_flaresolverr
+                    local np
+                    np="$(csv_add_item "${profiles}" "flaresolverr")"
+                    update_env_profiles "${env_file}" "${np}"
+                    compose_cmd up -d "${FLARESOLVERR_CONTAINER_NAME}"
+                    sleep 2
+                    local cf_state
+                    cf_state="$(docker inspect -f '{{.State.Status}}' "${FLARESOLVERR_CONTAINER_NAME}" 2>/dev/null || echo "unknown")"
+                    if [[ "${cf_state}" == "running" ]]; then
+                        ok "FlareSolverr 已启动。请在 Grok2API 后台设置 Clearance 地址 http://flaresolverr:8191，并选择 flaresolverr 或 on_demand 模式。"
+                    else
+                        warn "FlareSolverr 当前状态: ${cf_state}，可执行 grok2api logs 或 docker compose logs flaresolverr 检查。"
+                    fi
+                fi
                 ;;
             0|"")
                 return 0
@@ -1667,6 +1762,18 @@ run_install_wizard() {
         profiles_val="$(csv_remove_item "${profiles_val}" "quality-guard")"
     fi
 
+    local clearance_enabled="false"
+    local default_clearance_yn="N"
+    if csv_has_item "${prev_profiles}" "flaresolverr"; then
+        default_clearance_yn="Y"
+    fi
+    if prompt_yn "是否启用 Cloudflare Clearance 自动求解组件 FlareSolverr？(后台 Clearance 地址使用 http://flaresolverr:8191)" "${default_clearance_yn}"; then
+        clearance_enabled="true"
+        profiles_val="$(csv_add_item "${profiles_val}" "flaresolverr")"
+    else
+        profiles_val="$(csv_remove_item "${profiles_val}" "flaresolverr")"
+    fi
+
     # 8. 密钥与初始管理员幂等处理
     local jwt_secret=""
     local cred_key=""
@@ -1734,6 +1841,10 @@ run_install_wizard() {
         fi
     fi
 
+    if [[ "${clearance_enabled}" == "true" ]]; then
+        ensure_compose_has_flaresolverr
+    fi
+
     TMP_DIR="${TMP_DIR:-$(mktemp -d)}"
     local cfg_tpl="${TMP_DIR}/config.example.yaml"
     fetch_or_fallback "${CONFIG_EXAMPLE_RAW_URL}" "${cfg_tpl}" write_fallback_config_example
@@ -1790,6 +1901,9 @@ run_install_wizard() {
     echo -e "  安装工作目录   : ${INSTALL_DIR}"
     echo -e "  存储驱动模式   : $( [[ -n "${db_url}" ]] && echo "PostgreSQL (外部库)" || echo "SQLite (Docker 卷 grok2api-data)" )"
     echo -e "  已启用扩展容器 : ${profiles_val:-无 (纯基础版)}"
+    if csv_has_item "${profiles_val}" "flaresolverr"; then
+        echo -e "  Clearance 服务 : ${GREEN}FlareSolverr 已启用${NC}，后台地址填写 ${CYAN}http://flaresolverr:8191${NC}，模式选择 flaresolverr 或 on_demand"
+    fi
     echo -e "  日常运维命令   : 任意目录输入 ${CYAN}${BOLD}grok2api${NC} 打开面板 (扩展开关: ${CYAN}grok2api addons${NC})"
     echo -e "${CYAN}${BOLD}============================================================${NC}\n"
 }
@@ -1808,7 +1922,7 @@ cmd_status() {
     ensure_installed
     section "grok2api 服务状态摘要"
 
-    local port img db_url secure_val profiles qg_cfg rr_cfg server_ip
+    local port img db_url secure_val profiles qg_cfg rr_cfg clearance_state server_ip
     port="$(extract_env_field "${INSTALL_DIR}/.env" "GROK2API_PORT")"
     img="$(extract_env_field "${INSTALL_DIR}/.env" "GROK2API_IMAGE")"
     db_url="$(extract_env_field "${INSTALL_DIR}/.env" "GROK2API_DATABASE_URL")"
@@ -1816,6 +1930,7 @@ cmd_status() {
     secure_val="$(extract_yaml_field "${INSTALL_DIR}/config.yaml" "auth" "secureCookies")"
     qg_cfg="$(extract_yaml_field "${INSTALL_DIR}/config.yaml" "qualityGuard" "enabled")"
     rr_cfg="$(extract_yaml_sub_field "${INSTALL_DIR}/config.yaml" "qualityGuard" "requestRetry" "enabled")"
+    clearance_state="$(docker inspect -f '{{.State.Status}}' "${FLARESOLVERR_CONTAINER_NAME}" 2>/dev/null || echo "未创建")"
     server_ip="$(detect_server_ip)"
 
     compose_cmd ps || true
@@ -1828,6 +1943,7 @@ cmd_status() {
     echo -e "  secureCookies  : ${secure_val:-false}"
     echo -e "  Quality Guard  : ${qg_cfg:-false} (激活 Profiles: ${profiles:-无})"
     echo -e "  requestRetry   : ${rr_cfg:-false}"
+    echo -e "  cf_clearance   : FlareSolverr ${clearance_state} (地址: http://flaresolverr:8191，需在后台选择 flaresolverr/on_demand)"
 }
 
 cmd_update() {
@@ -1843,8 +1959,17 @@ cmd_update() {
     local profiles
     profiles="$(extract_env_field "${INSTALL_DIR}/.env" "COMPOSE_PROFILES")"
 
+    if csv_has_item "${profiles}" "flaresolverr"; then
+        ensure_compose_has_flaresolverr
+    fi
+
     info "正在拉取最新主程序镜像 (全程保留现有密钥与数据卷)..."
     compose_cmd pull "${CONTAINER_NAME}"
+
+    if csv_has_item "${profiles}" "flaresolverr"; then
+        info "正在拉取 FlareSolverr 最新镜像..."
+        compose_cmd pull "${FLARESOLVERR_CONTAINER_NAME}" || warn "FlareSolverr 镜像拉取失败，主服务仍会继续升级。"
+    fi
 
     if csv_has_item "${profiles}" "quality-guard"; then
         info "同步更新 tools/egress-quality-guard 脚本并重新构建 Sidecar..."
@@ -1852,6 +1977,14 @@ cmd_update() {
         compose_cmd up -d --build
     else
         compose_cmd up -d
+    fi
+
+    if csv_has_item "${profiles}" "flaresolverr"; then
+        local clearance_state
+        clearance_state="$(docker inspect -f '{{.State.Status}}' "${FLARESOLVERR_CONTAINER_NAME}" 2>/dev/null || echo "unknown")"
+        if [[ "${clearance_state}" != "running" ]]; then
+            warn "FlareSolverr 升级后状态为 ${clearance_state}，可执行 docker compose logs flaresolverr 检查。"
+        fi
     fi
 
     info "清理已淘汰的悬空旧镜像..."
@@ -1868,6 +2001,9 @@ cmd_start() {
     ensure_installed
     local profiles
     profiles="$(extract_env_field "${INSTALL_DIR}/.env" "COMPOSE_PROFILES")"
+    if csv_has_item "${profiles}" "flaresolverr"; then
+        ensure_compose_has_flaresolverr
+    fi
     if csv_has_item "${profiles}" "quality-guard"; then
         compose_cmd up -d --build
     else
@@ -1888,6 +2024,11 @@ cmd_stop() {
 cmd_restart() {
     require_root
     ensure_installed
+    local profiles
+    profiles="$(extract_env_field "${INSTALL_DIR}/.env" "COMPOSE_PROFILES")"
+    if csv_has_item "${profiles}" "flaresolverr"; then
+        ensure_compose_has_flaresolverr
+    fi
     compose_cmd restart
     local port
     port="$(extract_env_field "${INSTALL_DIR}/.env" "GROK2API_PORT")"
@@ -2043,7 +2184,7 @@ cmd_uninstall() {
             if [[ -f "${INSTALL_DIR}/docker-compose.yml" ]]; then
                 compose_cmd down || true
             fi
-            docker rm -f "${QG_CONTAINER_NAME}" "${WARP_CONTAINER_NAME}" >/dev/null 2>&1 || true
+            docker rm -f "${QG_CONTAINER_NAME}" "${WARP_CONTAINER_NAME}" "${FLARESOLVERR_CONTAINER_NAME}" >/dev/null 2>&1 || true
             rm -f "${CLI_BIN}"
             ok "已移除 grok2api 相关容器与全局命令。配置与数据卷仍保留在 ${INSTALL_DIR}。"
             ;;
@@ -2057,7 +2198,7 @@ cmd_uninstall() {
             if [[ -f "${INSTALL_DIR}/docker-compose.yml" ]]; then
                 compose_cmd down -v || true
             fi
-            docker rm -f "${QG_CONTAINER_NAME}" "${WARP_CONTAINER_NAME}" >/dev/null 2>&1 || true
+            docker rm -f "${QG_CONTAINER_NAME}" "${WARP_CONTAINER_NAME}" "${FLARESOLVERR_CONTAINER_NAME}" >/dev/null 2>&1 || true
             if [[ -n "${INSTALL_DIR}" && "${INSTALL_DIR}" != "/" && "${INSTALL_DIR}" != "/opt" && "${INSTALL_DIR}" != "/root" ]]; then
                 rm -rf "${INSTALL_DIR}"
             fi
@@ -2093,7 +2234,7 @@ show_panel() {
 
         echo -e "  ------------------------------------------------------------"
         echo -e "  ${CYAN}1)${NC} 查看运行状态与访问地址          (status)"
-        echo -e "  ${CYAN}2)${NC} 扩展组件与高级功能开关          (addons: QualityGuard / WARP / 重试 / 反代)"
+        echo -e "  ${CYAN}2)${NC} 扩展组件与高级功能开关          (addons: QualityGuard / WARP / Clearance / 重试)"
         echo -e "  ${CYAN}3)${NC} 更新镜像与扩展组件版本          (update)"
         echo -e "  ${CYAN}4)${NC} 重启服务                        (restart)"
         echo -e "  ${CYAN}5)${NC} 启动 / 停止服务                 (start / stop)"
@@ -2150,11 +2291,11 @@ print_help() {
 可用命令:
   (无参数)              首次运行时进入安装向导；已安装时打开交互式运维面板
   install               运行交互式安装/重新配置向导 (保留已有加密密钥)
-  addons                打开扩展组件中心 (一键开关 Quality Guard / requestRetry / WARP / 反代等)
+  addons                打开扩展组件中心 (一键开关 Quality Guard / requestRetry / WARP / FlareSolverr / 反代等)
   enable-quality-guard  在现有基础版上一键开启 qualityGuard 配置并构建启动 quality-guard Sidecar
   disable-quality-guard 关闭 qualityGuard 及 Sidecar 容器
   status                查看容器运行状态、监听端口、扩展组件与访问地址
-  update                备份配置并更新主镜像及已启用的 Sidecar
+  update                备份配置并更新主镜像及已启用的扩展组件 (含 FlareSolverr)
   self-update           从 GitHub 更新 /usr/local/bin/grok2api 脚本自身
   start / stop / restart启动 / 停止 / 重启服务
   logs                  实时查看主容器与 Sidecar 日志 (Ctrl+C 退出)
@@ -2224,3 +2365,5 @@ main() {
 if [[ "${GROK2API_SOURCED_FOR_TEST:-0}" != "1" ]]; then
     main "$@"
 fi
+
+
