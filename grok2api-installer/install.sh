@@ -1885,6 +1885,9 @@ run_install_wizard() {
             compose_cmd restart "${CONTAINER_NAME}" || true
         fi
         compose_cmd up -d "${CONTAINER_NAME}"
+        if csv_has_item "${profiles_val}" "flaresolverr"; then
+            compose_cmd up -d "${FLARESOLVERR_CONTAINER_NAME}"
+        fi
         build_and_start_quality_guard
     else
         compose_cmd up -d
@@ -1999,6 +2002,9 @@ cmd_update() {
         info "同步更新 tools/egress-quality-guard 脚本并重新构建 Sidecar..."
         ensure_quality_guard_build_files || true
         compose_cmd up -d "${CONTAINER_NAME}"
+        if csv_has_item "${profiles}" "flaresolverr"; then
+            compose_cmd up -d "${FLARESOLVERR_CONTAINER_NAME}"
+        fi
         build_and_start_quality_guard
     else
         compose_cmd up -d
@@ -2031,6 +2037,9 @@ cmd_start() {
     fi
     if csv_has_item "${profiles}" "quality-guard"; then
         compose_cmd up -d "${CONTAINER_NAME}"
+        if csv_has_item "${profiles}" "flaresolverr"; then
+            compose_cmd up -d "${FLARESOLVERR_CONTAINER_NAME}"
+        fi
         build_and_start_quality_guard
     else
         compose_cmd up -d
