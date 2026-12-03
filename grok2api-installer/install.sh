@@ -1,4 +1,3 @@
-Attempting to perform the InitializeDefaultDrives operation on the 'FileSystem' provider failed.
 #!/usr/bin/env bash
 # ==============================================================================
 # grok2api Linux 交互式一键安装与日常运维脚本 v2 (Bash + Docker Compose + 扩展组件)
@@ -2365,5 +2364,4 @@ main() {
 if [[ "${GROK2API_SOURCED_FOR_TEST:-0}" != "1" ]]; then
     main "$@"
 fi
-
 

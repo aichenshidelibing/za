@@ -58,6 +58,12 @@ curl -fsSL https://raw.githubusercontent.com/aichenshidelibing/za/main/grok2api-
    - 支持在单机 SQLite 与外部 PostgreSQL 之间增量切换（自动拦截旧版 `+asyncpg` 格式）。
 8. **HTTPS 反代登录 Cookie 保护 (`auth.secureCookies`)**
    - HTTP + IP 直连保持 `false`，套用 HTTPS 域名反代后一键切为 `true`。
+9. **Cloudflare Clearance 自动求解 (`flaresolverr` Compose Profile)**
+   - 安装时或 `grok2api addons` 中按需启用 FlareSolverr，服务只加入 Docker 内网，不暴露宿主机端口；升级时会保留并更新已启用的 profile。
+   - 启用后在 Grok2API 管理后台的 Web/Console 出口节点中，将 Clearance 地址设置为 `http://flaresolverr:8191`，模式选择 `flaresolverr` 或 `on_demand`。
+   - `manual` 模式下由你在后台为对应出口节点配置 `cf_clearance` Cookie。Cookie 与出口节点绑定，脚本不会把 Cookie 写入 `.env`、`config.yaml`、命令行参数或日志。Grok Build 出口不使用该 Cookie。
+
+> FlareSolverr 只是自动求解服务。Cloudflare 验证可能受目标站点、出口 IP、浏览器指纹和上游策略影响，启用容器后请在后台按出口节点选择 `manual`、`flaresolverr` 或 `on_demand`。
 
 > **使用出口代理的注意事项**：`egress-quality-guard` 容器通过 Docker 内网访问 `http://grok2api:8000`，上游请求由 `grok2api` 走你在 Web 后台配置的出口代理发出，无需也不应给容器注入全局 `HTTP_PROXY` 环境变量；如果你只在后台配了 **1～2 个**出口代理，开启 `qualityGuard` 时将 `minimumHealthyNodes` 设为 **`1`** 并保持 `failClosed: false` 即可。
 
@@ -68,7 +74,7 @@ curl -fsSL https://raw.githubusercontent.com/aichenshidelibing/za/main/grok2api-
 | 命令 | 说明 |
 | :--- | :--- |
 | `grok2api` | 打开交互式数字运维管理面板 |
-| `grok2api addons` | 打开**扩展组件与高级功能开关中心** |
+| `grok2api addons` | 打开**扩展组件与高级功能开关中心**，包含 FlareSolverr Clearance 服务 |
 | `grok2api enable-quality-guard` | 在现有基础版上一键增量开启 `qualityGuard` 与 `quality-guard` Sidecar |
 | `grok2api disable-quality-guard` | 一键关闭 `qualityGuard` 并移除 Sidecar 容器 |
 | `grok2api status` | 查看容器运行状态、监听端口、已启用扩展与访问地址 |
