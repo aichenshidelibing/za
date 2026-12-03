@@ -1082,6 +1082,30 @@ ensure_quality_guard_build_files() {
     ok "Quality Guard 构建上下文已就绪 (${qg_dir})"
 }
 
+quality_guard_image_name() {
+    printf '%s-egress-quality-guard' "${COMPOSE_PROJECT_NAME:-grok2api}"
+}
+
+build_and_start_quality_guard() {
+    if compose_cmd up -d --build egress-quality-guard; then
+        return 0
+    fi
+
+    warn "Docker Compose 的 Buildx 版本不满足当前构建要求，正在切换兼容构建模式..."
+    local image_name
+    image_name="$(quality_guard_image_name)"
+    if ! DOCKER_BUILDKIT=0 docker build \
+        --tag "${image_name}" \
+        --file "${INSTALL_DIR}/tools/egress-quality-guard/Dockerfile" \
+        "${INSTALL_DIR}"; then
+        err "Quality Guard 兼容构建仍然失败，请升级 Docker Buildx 至 0.17.0 或更高版本后重试。"
+        return 1
+    fi
+
+    info "兼容镜像已构建，正在启动 egress-quality-guard..."
+    compose_cmd up -d egress-quality-guard
+}
+
 ensure_compose_has_uncommented_warp() {
     local compose_file="${INSTALL_DIR}/docker-compose.yml"
     if grep -Eq '^[[:space:]]{2}warp:' "${compose_file}" 2>/dev/null; then
@@ -1361,7 +1385,7 @@ enable_quality_guard_action() {
     wait_for_healthy "${port:-8000}"
 
     info "正在构建并启动 egress-quality-guard Sidecar 容器..."
-    compose_cmd up -d --build egress-quality-guard
+    build_and_start_quality_guard
     sleep 2
 
     local qg_state
@@ -1860,7 +1884,8 @@ run_install_wizard() {
         if docker inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
             compose_cmd restart "${CONTAINER_NAME}" || true
         fi
-        compose_cmd up -d --build
+        compose_cmd up -d "${CONTAINER_NAME}"
+        build_and_start_quality_guard
     else
         compose_cmd up -d
     fi
@@ -1973,7 +1998,8 @@ cmd_update() {
     if csv_has_item "${profiles}" "quality-guard"; then
         info "同步更新 tools/egress-quality-guard 脚本并重新构建 Sidecar..."
         ensure_quality_guard_build_files || true
-        compose_cmd up -d --build
+        compose_cmd up -d "${CONTAINER_NAME}"
+        build_and_start_quality_guard
     else
         compose_cmd up -d
     fi
@@ -2004,7 +2030,8 @@ cmd_start() {
         ensure_compose_has_flaresolverr
     fi
     if csv_has_item "${profiles}" "quality-guard"; then
-        compose_cmd up -d --build
+        compose_cmd up -d "${CONTAINER_NAME}"
+        build_and_start_quality_guard
     else
         compose_cmd up -d
     fi
