@@ -354,11 +354,24 @@ wait_healthy() {
   return 0
 }
 
+has_modern_buildx() {
+  local v
+  v=$(docker buildx version 2>/dev/null | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' | head -n1 | tr -d 'v' || true)
+  [[ -n "$v" ]] && dpkg --compare-versions "$v" ge "0.17.0"
+}
+
 do_up() {
   info "拉取镜像..."
   dc pull grok2api flaresolverr
   info "构建并启动 (grok2api + egress-quality-guard + flaresolverr), 首次构建需要几分钟..."
-  dc up -d --build --remove-orphans
+  if has_modern_buildx; then
+    dc up -d --build --remove-orphans
+  else
+    warn "未检测到 buildx >= 0.17.0, 改用传统 docker build 构建 quality-guard 镜像..."
+    DOCKER_BUILDKIT=0 docker build -t grok2api-egress-quality-guard \
+      -f "$INSTALL_DIR/tools/egress-quality-guard/Dockerfile" "$INSTALL_DIR"
+    dc up -d --remove-orphans
+  fi
   wait_healthy
   dc ps
 }
