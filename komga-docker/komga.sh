@@ -8,10 +8,21 @@ YES=0
 PORT_ARG=
 EMAIL_ARG=
 VERSION_ARG=
+DATA_DIR_ARG=
+LIBRARY_SUBDIR_ARG=
+BIND_ARG=
+UID_ARG=
+GID_ARG=
+TIMEZONE_ARG=
+HEAP_ARG=
+DATA_WRITE_ARG=
+RUNTIME_ARGS=0
+CONFIGURE_WIZARD=0
 TX_KIND=
 TX_OLD=
 TX_BACKUP=
 TX_RUNNING=false
+PERMISSION_PROBE=
 
 say() { printf '\n%s\n' "$*"; }
 die() { printf '错误：%s\n' "$*" >&2; exit 1; }
@@ -32,17 +43,29 @@ ask() {
 usage() {
   cat <<'EOF'
 用法：bash komga.sh [命令] [选项]
-命令：install 安装；update 更新；start 启动/恢复首次安装；stop 停止；
+命令：install 安装；update 更新；configure 修改配置；start 启动/恢复首次安装；stop 停止；
       restart 重启；status 状态；logs 日志；backup 备份；info 查看登录信息；
       menu 交互菜单（默认）。
 选项：--dir 路径       安装目录（默认 /opt/komga）
-      --port 端口      首次安装指定端口，random 表示随机
+      --port 端口      安装/修改/更新时指定端口，random 表示随机
+      --data-dir 路径  宿主机共享父目录，全部子目录映射到 /data 下
+      --library-subdir 相对路径  默认漫画子目录，首次默认 漫画；. 表示父目录本身
+      --bind IPv4     监听地址，例如 0.0.0.0 或 127.0.0.1
+      --uid UID       容器用户 ID（非零）
+      --gid GID       容器组 ID（非零）
+      --timezone 时区 时区，例如 Asia/Shanghai
+      --heap 内存     Java 最大堆，例如 1g、2048m
+      --data-write yes/no  是否允许写入共享目录，默认 no
+      --configure     更新时同时进入配置向导
       --email 邮箱     首次安装指定管理员邮箱，random 表示随机
       --version x.y.z  安装/更新到指定正式版本；默认最新正式版
-      --yes            使用默认值，随机生成账号密码；允许安装缺少的依赖
+      --yes            安装采用默认值及随机凭据；配置/更新保留未指定选项
       -h, --help       查看帮助
 示例：sudo bash komga.sh install
       sudo bash /opt/komga/komga.sh update
+      sudo bash /opt/komga/komga.sh configure
+      sudo bash /opt/komga/komga.sh update --configure
+      sudo bash komga.sh install --data-dir /download
       bash komga.sh install --dir "$HOME/komga" --yes
 密码在安装时隐蔽输入；不接受命令行明文密码。
 EOF
@@ -103,6 +126,34 @@ try:
                        'install.json', 'credentials.json'}
             if set(os.listdir(args[0])) - allowed:
                 raise ValueError('安装目录包含其他文件，请选择独立的空目录，例如 /opt/komga')
+    elif mode == 'library-path':
+        root = os.path.realpath(args[0])
+        sub = args[1] or '.'
+        if os.path.isabs(sub) or any(ord(c) < 32 or ord(c) == 127 or c in ',:"' for c in sub):
+            raise ValueError('默认子目录须是共享父目录内的相对路径，例如 漫画；. 表示父目录')
+        target = os.path.realpath(os.path.join(root, sub))
+        if os.path.commonpath([root, target]) != root:
+            raise ValueError('默认子目录不能通过 .. 或符号链接超出共享父目录')
+        if os.path.exists(target) and not os.path.isdir(target):
+            raise ValueError('默认子目录不是文件夹')
+        print(os.path.relpath(target, root))
+    elif mode == 'prepare-data':
+        # 只调整本次新建目录，不改动已有目录或书籍的权限。
+        root, sub, uid, gid = args
+        def create(path):
+            missing = []
+            while not os.path.exists(path):
+                missing.append(path)
+                path = os.path.dirname(path)
+            for path in reversed(missing):
+                os.mkdir(path, 0o755)
+                os.chmod(path, 0o755)
+                if os.geteuid() == 0:
+                    os.chown(path, int(uid), int(gid))
+            if not os.path.isdir(path):
+                raise ValueError('共享路径或默认子目录不是文件夹')
+        create(root)
+        create(os.path.join(root, sub))
     elif mode == 'ip':
         if ipaddress.ip_address(args[0]).version != 4:
             raise ValueError('请填写 IPv4 地址，例如 0.0.0.0 或 127.0.0.1')
@@ -167,7 +218,7 @@ try:
             raise ValueError('端口已占用，或找不到可用端口')
     elif mode == 'save':
         keys = ('container', 'port', 'bind', 'data_dir', 'uid', 'gid', 'timezone',
-                'heap', 'repository', 'version', 'image_id', 'data_write')
+                'heap', 'repository', 'version', 'image_id', 'data_write', 'library_subdir')
         data = dict(zip(keys, args[1:]))
         data.update(schema=1, initialized=False,
                     created_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
@@ -175,11 +226,12 @@ try:
     elif mode == 'load':
         data = read_config(args[0])
         keys = ('container', 'port', 'bind', 'data_dir', 'uid', 'gid', 'timezone',
-                'heap', 'repository', 'version', 'image_id', 'data_write', 'initialized')
+                'heap', 'repository', 'version', 'image_id', 'data_write', 'initialized', 'library_subdir')
         if data.get('schema') != 1:
             raise ValueError('配置版本不受支持')
         for key in keys:
-            value = str(data[key]).lower() if isinstance(data[key], bool) else str(data[key])
+            raw = data.get(key, '.') if key == 'library_subdir' else data[key]
+            value = str(raw).lower() if isinstance(raw, bool) else str(raw)
             if '\n' in value or '\r' in value:
                 raise ValueError('配置包含非法换行')
             print(value)
@@ -296,13 +348,83 @@ load_config() {
   local values
   values=$(helper load "$CONFIG") || die '读取安装配置失败。'
   mapfile -t values <<< "$values"
-  ((${#values[@]} == 13)) || die '安装配置字段不完整。'
+  ((${#values[@]} == 14)) || die '安装配置字段不完整。'
   NAME=${values[0]} PORT=${values[1]} BIND=${values[2]} DATA_DIR=${values[3]}
   RUN_UID=${values[4]} RUN_GID=${values[5]} TIMEZONE=${values[6]} HEAP=${values[7]}
   REPOSITORY=${values[8]} VERSION=${values[9]} IMAGE_ID=${values[10]}
   DATA_WRITE=${values[11]} INITIALIZED=${values[12]}
+  LIBRARY_SUBDIR=${values[13]}
+  set_probe_host
+}
+set_probe_host() {
   PROBE_HOST=$BIND
   [[ "$BIND" != 0.0.0.0 ]] || PROBE_HOST=127.0.0.1
+}
+setting() {
+  local variable=$1 prompt=$2 current=$3 supplied=$4
+  if [[ -n "$supplied" ]]; then printf -v "$variable" '%s' "$supplied"
+  elif [[ "$ACTION" == install || "$CONFIGURE_WIZARD" == 1 ]]; then ask "$variable" "$prompt" "$current"
+  else printf -v "$variable" '%s' "$current"; fi
+}
+runtime_settings() {
+  local previous_port=${PORT:-} writable
+  setting PORT '宿主机端口，random 表示随机' "${PORT:-random}" "$PORT_ARG"
+  # 保留自己正在使用的端口；更换监听地址后的冲突由容器实际启动检查。
+  if [[ "$ACTION" == install || "$PORT" != "$previous_port" ]]; then PORT=$(helper port "$PORT"); fi
+  setting BIND '监听 IPv4（0.0.0.0 所有网卡，127.0.0.1 仅本机）' "${BIND:-0.0.0.0}" "$BIND_ARG"
+  helper ip "$BIND"
+  setting DATA_DIR '宿主机共享父目录（如 /download，所有子目录均挂载）' "${DATA_DIR:-$INSTALL_DIR/data}" "$DATA_DIR_ARG"
+  DATA_DIR=$(helper path "$DATA_DIR")
+  case "$DATA_DIR/" in "$INSTALL_DIR/"|"$INSTALL_DIR/config/"*|"$INSTALL_DIR/backups/"*) die '共享目录不能覆盖安装目录、配置或备份目录。';; esac
+  case "$INSTALL_DIR/" in "$DATA_DIR/"*) die '安装目录不能位于共享目录内部。';; esac
+  setting LIBRARY_SUBDIR '默认漫画子目录（相对路径，. 表示共享父目录本身）' "${LIBRARY_SUBDIR:-漫画}" "$LIBRARY_SUBDIR_ARG"
+  LIBRARY_SUBDIR=$(helper library-path "$DATA_DIR" "$LIBRARY_SUBDIR")
+  [[ "${DATA_WRITE:-false}" != true ]] && writable=no || writable=yes
+  setting writable '允许 Komga 写入共享目录？yes/no' "$writable" "$DATA_WRITE_ARG"
+  case "$writable" in yes|y|Y|true) DATA_WRITE=true;; no|n|N|false) DATA_WRITE=false;; *) die '请填写 yes 或 no。';; esac
+  local uid_default=${SUDO_UID:-$(id -u)} gid_default=${SUDO_GID:-$(id -g)}
+  [[ "$uid_default" != 0 ]] || uid_default=1000
+  [[ "$gid_default" != 0 ]] || gid_default=1000
+  setting RUN_UID '容器 UID（需能读取共享目录及所需子目录）' "${RUN_UID:-$uid_default}" "$UID_ARG"
+  setting RUN_GID '容器 GID' "${RUN_GID:-$gid_default}" "$GID_ARG"
+  [[ "$RUN_UID" =~ ^[1-9][0-9]{0,8}$ && "$RUN_GID" =~ ^[1-9][0-9]{0,8}$ ]] || die 'UID/GID 必须为非零整数。'
+  if [[ $EUID != 0 && ( "$RUN_UID" != "$(id -u)" || "$RUN_GID" != "$(id -g)" ) ]]; then die '普通用户请使用自己的 UID/GID，或用 sudo 运行。'; fi
+  setting TIMEZONE '时区' "${TIMEZONE:-Asia/Shanghai}" "$TIMEZONE_ARG"
+  [[ "$TIMEZONE" =~ ^[a-zA-Z0-9_+/-]+$ && "$TIMEZONE" != *..* ]] || die '时区格式不正确。'
+  [[ ! -d /usr/share/zoneinfo || -f "/usr/share/zoneinfo/$TIMEZONE" ]] || die '系统中找不到该时区。'
+  setting HEAP 'Java 最大堆内存（建议主机至少预留 2GB 可用内存）' "${HEAP:-1g}" "$HEAP_ARG"
+  [[ "$HEAP" =~ ^[1-9][0-9]*[mMgG]$ ]] || die '内存格式应为 1024m、2g 等。'
+  set_probe_host
+}
+settings_key() {
+  printf '%s\n' "$PORT" "$BIND" "$DATA_DIR" "$LIBRARY_SUBDIR" "$DATA_WRITE" "$RUN_UID" "$RUN_GID" "$TIMEZONE" "$HEAP"
+}
+prepare_data() { helper prepare-data "$DATA_DIR" "$LIBRARY_SUBDIR" "$RUN_UID" "$RUN_GID"; }
+permission_check() {
+  local config_path=$1 image=$2 data_mount="type=bind,source=$DATA_DIR,target=/data" library_path=/data
+  [[ "$LIBRARY_SUBDIR" == . ]] || library_path+=/"$LIBRARY_SUBDIR"
+  [[ "$DATA_WRITE" == true ]] || data_mount+=,readonly
+  docker run --rm --network none --user "$RUN_UID:$RUN_GID" \
+    --cap-drop ALL --security-opt no-new-privileges:true \
+    --mount "type=bind,source=$config_path,target=/config" \
+    --mount "$data_mount" --env "KOMGA_DATA_WRITE=$DATA_WRITE" --env "KOMGA_LIBRARY_PATH=$library_path" \
+    --entrypoint /bin/sh "$image" -ec \
+    'test -w /config && test -r /data && test -x /data && test -r "$KOMGA_LIBRARY_PATH" && test -x "$KOMGA_LIBRARY_PATH" && { [ "$KOMGA_DATA_WRITE" != true ] || { test -w /data && test -w "$KOMGA_LIBRARY_PATH"; }; }'
+}
+cleanup_probe() {
+  if [[ -n "$PERMISSION_PROBE" ]]; then rmdir -- "$PERMISSION_PROBE" || true; PERMISSION_PROBE=; fi
+}
+preflight_settings() {
+  local image=$1
+  prepare_data
+  PERMISSION_PROBE=$(mktemp -d "$INSTALL_DIR/.permission-check.XXXXXX")
+  chmod 755 "$PERMISSION_PROBE"
+  if [[ $EUID == 0 ]]; then chown "$RUN_UID:$RUN_GID" "$PERMISSION_PROBE"; fi
+  if ! permission_check "$PERMISSION_PROBE" "$image"; then
+    cleanup_probe
+    die '新 UID/GID 无法访问共享父目录或默认子目录；请检查目录权限或 SELinux 挂载策略。旧服务尚未停止。'
+  fi
+  cleanup_probe
 }
 create_container() {
   local name=$1 image=$2 bind=$3 port=$4 phase=$5 data_mount
@@ -337,14 +459,14 @@ diagnostics() {
   printf '查看日志：bash %q logs --dir %q\n' "$INSTALL_DIR/komga.sh" "$INSTALL_DIR" >&2
 }
 
-# 只有更新的事务分支会还原数据库；配置备份在停机后制作。
+# 更新与配置变更共用事务；配置备份在停机后制作。
 rollback() {
   local failed=0
   trap - ERR INT TERM
   set +e
   case "$TX_KIND" in
     update)
-      say '更新未完成，正在恢复旧容器和更新前数据库……' >&2
+      say '变更未完成，正在恢复旧容器、原配置和数据库……' >&2
       if container_exists "$NAME"; then
         owned "$NAME" && docker rm -f "$NAME" >/dev/null || failed=1
       fi
@@ -357,7 +479,7 @@ rollback() {
       fi
       if container_exists "$TX_OLD"; then docker rename "$TX_OLD" "$NAME" || failed=1; fi
       if [[ "$TX_RUNNING" == true && "$failed" == 0 ]]; then docker start "$NAME" >/dev/null || failed=1; fi
-      ((failed == 0)) && say '已恢复旧版本及数据库。' >&2
+      ((failed == 0)) && say '已恢复原配置、旧版本及数据库。' >&2
       ;;
     stopped)
       if [[ -n "$TX_OLD" ]] && container_exists "$TX_OLD" && ! container_exists "$NAME"; then
@@ -372,6 +494,7 @@ rollback() {
       fi
       ;;
   esac
+  cleanup_probe
   TX_KIND=
   if ((failed)); then printf '自动恢复未全部完成，请保留 %s 中的备份并检查容器状态。\n' "$INSTALL_DIR/backups" >&2; fi
   return 0
@@ -417,40 +540,17 @@ bootstrap() {
 install_service() {
   [[ ! -e "$CONFIG" ]] || die '该目录已有安装配置，请使用 start/update；首次安装失败也可用 start 重试。'
   [[ ! -e "$INSTALL_DIR/config" ]] || die 'config 目录已存在但无安装状态，停止以保护旧数据库；请换安装目录。'
-  local generated email password password_again uid_default gid_default writable name_default data_created=0 data_mount
+  local generated email password password_again name_default
   VERSION=$(resolve_version)
   say "将安装 Komga 正式版 $VERSION。"
   ask REPOSITORY '镜像仓库（gotson/komga 或 ghcr.io/gotson/komga）' gotson/komga
   [[ "$REPOSITORY" == gotson/komga || "$REPOSITORY" == ghcr.io/gotson/komga ]] || die '只支持 Komga 官方仓库。'
-  PORT=${PORT_ARG:-}
-  [[ -n "$PORT" ]] || ask PORT '宿主机端口，random 表示随机' random
-  PORT=$(helper port "$PORT")
-  ask BIND '监听 IPv4（0.0.0.0 所有网卡，127.0.0.1 仅本机）' 0.0.0.0
-  helper ip "$BIND"
+  runtime_settings
   name_default="komga-$PORT"
   ask NAME '容器名称' "$name_default"
   [[ "$NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$ ]] || die '容器名称格式不正确。'
   ! container_exists "$NAME" || die "容器名 $NAME 已被使用。"
   ! container_exists "$NAME-setup" || die "容器名 $NAME-setup 已被使用。"
-  ask DATA_DIR '漫画在宿主机的目录' "$INSTALL_DIR/data"
-  DATA_DIR=$(helper path "$DATA_DIR")
-  case "$DATA_DIR/" in "$INSTALL_DIR/"|"$INSTALL_DIR/config/"*|"$INSTALL_DIR/backups/"*) die '漫画目录不能覆盖安装目录、配置或备份目录。';; esac
-  case "$INSTALL_DIR/" in "$DATA_DIR/"*) die '安装目录不能位于漫画目录内部。';; esac
-  ask writable '允许 Komga 写入漫画目录？yes/no' no
-  case "$writable" in yes|y|Y) DATA_WRITE=true;; no|n|N) DATA_WRITE=false;; *) die '请填写 yes 或 no。';; esac
-  uid_default=${SUDO_UID:-$(id -u)}
-  gid_default=${SUDO_GID:-$(id -g)}
-  [[ "$uid_default" != 0 ]] || uid_default=1000
-  [[ "$gid_default" != 0 ]] || gid_default=1000
-  ask RUN_UID '容器 UID（需能读取漫画目录）' "$uid_default"
-  ask RUN_GID '容器 GID' "$gid_default"
-  [[ "$RUN_UID" =~ ^[1-9][0-9]{0,8}$ && "$RUN_GID" =~ ^[1-9][0-9]{0,8}$ ]] || die 'UID/GID 必须为非零整数。'
-  if [[ $EUID != 0 && ( "$RUN_UID" != "$(id -u)" || "$RUN_GID" != "$(id -g)" ) ]]; then die '普通用户请使用自己的 UID/GID，或用 sudo 运行。'; fi
-  ask TIMEZONE '时区' Asia/Shanghai
-  [[ "$TIMEZONE" =~ ^[a-zA-Z0-9_+/-]+$ && "$TIMEZONE" != *..* ]] || die '时区格式不正确。'
-  [[ ! -d /usr/share/zoneinfo || -f "/usr/share/zoneinfo/$TIMEZONE" ]] || die '系统中找不到该时区。'
-  ask HEAP 'Java 最大堆内存（建议主机至少预留 2GB 可用内存）' 1g
-  [[ "$HEAP" =~ ^[1-9][0-9]*[mMgG]$ ]] || die '内存格式应为 1024m、2g 等。'
   generated=$(helper random)
   email=${EMAIL_ARG:-}
   [[ -n "$email" ]] || ask email '管理员邮箱，random 表示随机' random
@@ -478,24 +578,13 @@ install_service() {
   case "$fs_type" in nfs*|cifs|smb*|fuse.sshfs|9p|ceph|glusterfs)
     die 'Komga 配置和数据库需要本地文件系统，不能放在网络挂载中；请更换 --dir。';;
   esac
+  prepare_data
   mkdir -p -- "$INSTALL_DIR/config" "$INSTALL_DIR/backups"
-  if [[ ! -d "$DATA_DIR" ]]; then mkdir -p -- "$DATA_DIR"; data_created=1; fi
   chmod 755 "$INSTALL_DIR/config"
-  if [[ $EUID == 0 ]]; then
-    chown "$RUN_UID:$RUN_GID" "$INSTALL_DIR/config"
-    (( data_created == 0 )) || chown "$RUN_UID:$RUN_GID" "$DATA_DIR"
-  fi
-  # 使用最终的容器身份检查权限，不更改已有漫画目录的所有者。
-  data_mount="type=bind,source=$DATA_DIR,target=/data"
-  [[ "$DATA_WRITE" == true ]] || data_mount+=,readonly
-  if ! docker run --rm --network none --user "$RUN_UID:$RUN_GID" \
-    --cap-drop ALL --security-opt no-new-privileges:true \
-    --mount "type=bind,source=$INSTALL_DIR/config,target=/config" \
-    --mount "$data_mount" --env "KOMGA_DATA_WRITE=$DATA_WRITE" \
-    --entrypoint /bin/sh "$IMAGE_ID" -ec \
-    'test -w /config && test -r /data && test -x /data && { [ "$KOMGA_DATA_WRITE" != true ] || test -w /data; }'; then
+  if [[ $EUID == 0 ]]; then chown "$RUN_UID:$RUN_GID" "$INSTALL_DIR/config"; fi
+  if ! permission_check "$INSTALL_DIR/config" "$IMAGE_ID"; then
     rmdir -- "$INSTALL_DIR/config" || true
-    die '容器 UID/GID 无法写入配置或访问漫画目录。请调整 UID/GID、目录权限或 SELinux 挂载策略后重试。'
+    die '容器 UID/GID 无法写入配置或访问共享父目录及默认子目录。请调整 UID/GID、目录权限或 SELinux 挂载策略后重试。'
   fi
   if [[ "$SELF_PATH" != "$INSTALL_DIR/komga.sh" ]]; then
     cp -- "$SELF_PATH" "$INSTALL_DIR/komga.sh"
@@ -504,7 +593,7 @@ install_service() {
   KOMGA_SETUP_EMAIL="$email" KOMGA_SETUP_PASSWORD="$password" helper credentials "$INSTALL_DIR/credentials.json"
   unset password password_again generated
   helper save "$CONFIG" "$NAME" "$PORT" "$BIND" "$DATA_DIR" "$RUN_UID" "$RUN_GID" \
-    "$TIMEZONE" "$HEAP" "$REPOSITORY" "$VERSION" "$IMAGE_ID" "$DATA_WRITE"
+    "$TIMEZONE" "$HEAP" "$REPOSITORY" "$VERSION" "$IMAGE_ID" "$DATA_WRITE" "$LIBRARY_SUBDIR"
   start_service
   show_info
 }
@@ -530,31 +619,53 @@ update_service() {
   [[ "$INITIALIZED" == true ]] || die '请先运行 start 完成首次初始化。'
   container_exists "$NAME" || die '容器不存在，请先运行 start。'
   assert_owned "$NAME"
-  local new_version new_image old_id
-  new_version=$(resolve_version)
-  say "拉取 Komga 正式版 $new_version……"
-  docker pull "$REPOSITORY:$new_version"
-  new_image=$(docker image inspect --format '{{.Id}}' "$REPOSITORY:$new_version")
+  local new_version=$VERSION new_image=$IMAGE_ID old_id old_settings old_uid=$RUN_UID old_gid=$RUN_GID
+  old_settings=$(settings_key)
+  if [[ "$ACTION" == configure ]]; then
+    CONFIGURE_WIZARD=1
+  elif (( CONFIGURE_WIZARD == 0 && RUNTIME_ARGS == 0 && YES == 0 )) && [[ -t 0 ]]; then
+    if confirm '更新前是否同时修改共享目录、端口等配置？'; then CONFIGURE_WIZARD=1; fi
+  fi
+  if [[ "$ACTION" == configure || "$CONFIGURE_WIZARD" == 1 || "$RUNTIME_ARGS" == 1 ]]; then runtime_settings; fi
+  if [[ "$ACTION" == update ]]; then
+    new_version=$(resolve_version)
+    say "拉取 Komga 正式版 $new_version……"
+    docker pull "$REPOSITORY:$new_version"
+    new_image=$(docker image inspect --format '{{.Id}}' "$REPOSITORY:$new_version")
+  fi
   old_id=$(docker inspect -f '{{.Image}}' "$NAME")
-  [[ "$new_image" != "$old_id" ]] || { say '当前已是目标版本，无需更新。'; return; }
+  if [[ "$new_image" == "$old_id" && "$(settings_key)" == "$old_settings" ]]; then
+    say '版本及配置未改变，无需重建容器。'
+    return
+  fi
+  preflight_settings "$new_image"
   TX_RUNNING=false
   running "$NAME" && TX_RUNNING=true
   TX_KIND=stopped
   docker stop -t 60 "$NAME" >/dev/null
-  snapshot "before-$new_version"
+  snapshot "before-$ACTION-$new_version"
   TX_OLD="$NAME-rollback-$(date -u +%Y%m%dT%H%M%SZ)-$$"
   docker rename "$NAME" "$TX_OLD"
   TX_KIND=update
+  if [[ "$RUN_UID:$RUN_GID" != "$old_uid:$old_gid" && $EUID == 0 ]]; then
+    # 仅变更本安装的配置树，不跟随符号链接，不触碰已有漫画文件。
+    chown -hR "$RUN_UID:$RUN_GID" "$INSTALL_DIR/config"
+  fi
+  permission_check "$INSTALL_DIR/config" "$new_image"
   create_container "$NAME" "$new_image" "$BIND" "$PORT" service
   docker start "$NAME" >/dev/null
   if ! wait_ready "$NAME" "$PORT" "$PROBE_HOST"; then
-    rollback; diagnostics; die '新版本启动失败，已尝试自动回滚。'
+    rollback; diagnostics; die '新容器启动失败，已尝试恢复原配置、旧容器和数据库。'
   fi
   if [[ "$TX_RUNNING" != true ]]; then docker stop -t 60 "$NAME" >/dev/null; fi
-  helper set "$CONFIG" version "$new_version" image_id "$new_image"
+  helper set "$CONFIG" version "$new_version" image_id "$new_image" port "$PORT" bind "$BIND" \
+    data_dir "$DATA_DIR" library_subdir "$LIBRARY_SUBDIR" uid "$RUN_UID" gid "$RUN_GID" \
+    timezone "$TIMEZONE" heap "$HEAP" data_write "$DATA_WRITE"
   TX_KIND=
   docker rm "$TX_OLD" >/dev/null || say "旧容器 $TX_OLD 未清理，可稍后手动处理。"
-  say "更新成功：$VERSION → $new_version。备份保留于 $TX_BACKUP"
+  say "变更成功：$VERSION → $new_version。备份保留于 $TX_BACKUP"
+  show_settings
+  say '共享目录改变后，请在 Komga 网页核对已有资料库的目录；账号和密码继续使用原来的设置。'
 }
 backup_service() {
   load_config
@@ -570,15 +681,24 @@ backup_service() {
   TX_KIND=
   say '备份包含配置、数据库和初始凭据；漫画原文件需另行备份。'
 }
-show_info() {
+show_settings() {
   load_config
-  printf '\n容器：%s\n版本：%s\n端口：%s\n漫画目录：%s（容器内 /data）\n' "$NAME" "$VERSION" "$PORT" "$DATA_DIR"
+  printf '\n容器：%s\n版本：%s\n端口：%s\n共享父目录：%s（容器内 /data）\n' "$NAME" "$VERSION" "$PORT" "$DATA_DIR"
+  local library_path=/data
+  [[ "$LIBRARY_SUBDIR" == . ]] || library_path+=/"$LIBRARY_SUBDIR"
+  printf '默认漫画目录：%s\nUID/GID：%s:%s\n时区：%s\nJava 最大堆：%s\n允许写入共享目录：%s\n' \
+    "$library_path" "$RUN_UID" "$RUN_GID" "$TIMEZONE" "$HEAP" "$DATA_WRITE"
   if [[ "$BIND" == 0.0.0.0 ]]; then printf '访问地址：http://服务器IP:%s\n本机访问：http://127.0.0.1:%s\n' "$PORT" "$PORT"
   else printf '访问地址：http://%s:%s\n' "$BIND" "$PORT"; fi
+  printf '网页新建资料库时选择 %s，也可选择 /data 下的其他子目录。\n' "$library_path"
+}
+show_info() {
+  show_settings
   helper info "$INSTALL_DIR/credentials.json"
   printf '凭据文件：%s/credentials.json（权限 600）\n' "$INSTALL_DIR"
   printf '一键更新：bash %q update --dir %q\n' "$INSTALL_DIR/komga.sh" "$INSTALL_DIR"
-  say '首次登录后在网页新建资料库，路径选择 /data。外网访问需配置路由/安全组，并建议使用 HTTPS 反向代理。'
+  printf '修改配置：bash %q configure --dir %q\n' "$INSTALL_DIR/komga.sh" "$INSTALL_DIR"
+  say '外网访问需配置路由/安全组，并建议使用 HTTPS 反向代理。'
 }
 menu() {
   local choice
@@ -588,6 +708,8 @@ Komga Docker 管理
 1) 安装       2) 一键更新   3) 状态
 4) 启动       5) 停止       6) 重启
 7) 日志       8) 备份       9) 登录信息
+10) 修改配置（目录、端口、权限、内存等）
+11) 更新并修改配置
 0) 退出
 EOF
   [[ -t 0 ]] || die '菜单需要终端；自动安装请用 install --yes。'
@@ -596,6 +718,7 @@ EOF
     1) ACTION=install;; 2) ACTION=update;; 3) ACTION=status;;
     4) ACTION=start;; 5) ACTION=stop;; 6) ACTION=restart;;
     7) ACTION=logs;; 8) ACTION=backup;; 9) ACTION=info;; 0) exit 0;;
+    10) ACTION=configure;; 11) ACTION=update; CONFIGURE_WIZARD=1;;
     *) die '无效选项。';;
   esac
 }
@@ -607,13 +730,22 @@ main() {
   [[ ! -f "$script_dir/install.json" ]] || INSTALL_DIR=$script_dir
   while (($#)); do
     case "$1" in
-      install|update|start|stop|restart|status|logs|backup|info|menu)
+      install|update|configure|start|stop|restart|status|logs|backup|info|menu)
         ((action_set == 0)) || die '只能指定一个命令。'
         ACTION=$1; action_set=1; shift;;
-      --dir|--port|--email|--version)
+      --dir|--port|--email|--version|--data-dir|--library-subdir|--bind|--uid|--gid|--timezone|--heap|--data-write)
         (($# >= 2)) || die "$1 缺少参数。"
-        case "$1" in --dir) INSTALL_DIR=$2;; --port) PORT_ARG=$2;; --email) EMAIL_ARG=$2;; --version) VERSION_ARG=$2;; esac
+        [[ -n "$2" && "$2" != --* ]] || die "$1 缺少有效参数。"
+        case "$1" in
+          --dir) INSTALL_DIR=$2;; --email) EMAIL_ARG=$2;; --version) VERSION_ARG=$2;;
+          --port) PORT_ARG=$2; RUNTIME_ARGS=1;; --data-dir) DATA_DIR_ARG=$2; RUNTIME_ARGS=1;;
+          --library-subdir) LIBRARY_SUBDIR_ARG=$2; RUNTIME_ARGS=1;;
+          --bind) BIND_ARG=$2; RUNTIME_ARGS=1;; --uid) UID_ARG=$2; RUNTIME_ARGS=1;;
+          --gid) GID_ARG=$2; RUNTIME_ARGS=1;; --timezone) TIMEZONE_ARG=$2; RUNTIME_ARGS=1;;
+          --heap) HEAP_ARG=$2; RUNTIME_ARGS=1;; --data-write) DATA_WRITE_ARG=$2; RUNTIME_ARGS=1;;
+        esac
         shift 2;;
+      --configure) CONFIGURE_WIZARD=1; shift;;
       --yes) YES=1; shift;;
       -h|--help) usage; return;;
       *) die "未知参数：$1";;
@@ -628,7 +760,9 @@ main() {
   CONFIG="$INSTALL_DIR/install.json"
   SELF_PATH=$(readlink -f -- "${BASH_SOURCE[0]}")
   [[ "$ACTION" != menu ]] || menu
-  if [[ "$ACTION" != install && ( -n "$PORT_ARG" || -n "$EMAIL_ARG" ) ]]; then die '--port/--email 仅适用于首次安装。'; fi
+  if [[ "$ACTION" != install && -n "$EMAIL_ARG" ]]; then die '--email 仅适用于首次安装；已有账号请在网页中修改。'; fi
+  if [[ "$RUNTIME_ARGS" == 1 && "$ACTION" != install && "$ACTION" != configure && "$ACTION" != update ]]; then die '运行配置选项仅适用于 install/configure/update。'; fi
+  if [[ "$CONFIGURE_WIZARD" == 1 && "$ACTION" != update ]]; then die '--configure 仅适用于 update。'; fi
   if [[ "$ACTION" != install && "$ACTION" != update && -n "$VERSION_ARG" ]]; then die '--version 仅适用于 install/update。'; fi
   if [[ "$ACTION" == install ]]; then
     helper install-dir "$INSTALL_DIR"
@@ -644,10 +778,9 @@ main() {
   if [[ "$ACTION" == info ]]; then show_info; return; fi
   ensure_docker
   case "$ACTION" in
-    install) install_service;; update) update_service;; start) start_service;; backup) backup_service;;
+    install) install_service;; update|configure) update_service;; start) start_service;; backup) backup_service;;
     status)
-      load_config
-      printf '记录版本：%s\n宿主机端口：%s\n' "$VERSION" "$PORT"
+      show_settings
       if container_exists "$NAME"; then
         assert_owned "$NAME"
         docker inspect -f '容器：{{.Name}}  状态：{{.State.Status}}  镜像：{{.Config.Image}}' "$NAME"

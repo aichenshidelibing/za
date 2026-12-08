@@ -18,5 +18,7 @@ elif args[0] == 'probe':
         Path(c['config'], 'database.sqlite').write_text('migrated database')
     failed = state.get('failure') == 'health' and c['image'] == 'sha256:new'
     failed |= state.get('failure') == 'setup-health' and args[1].endswith('-setup')
+    failed |= (state.get('failure') == 'configure-health' and
+               any('-rollback-' in name for name in state['containers']))
 path.write_text(json.dumps(state))
 sys.exit(1 if failed else 0)

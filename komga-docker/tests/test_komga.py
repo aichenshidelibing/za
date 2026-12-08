@@ -9,12 +9,15 @@ import http.server
 import json
 import os
 from pathlib import Path
+import pty
+import select
 import shutil
 import socket
 import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -57,6 +60,37 @@ class ScriptTests(unittest.TestCase):
         else:
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
+
+    def terminal_command(self, *args, answers):
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            ['bash', str(HERE / 'runner.sh'), *args, '--dir', str(self.install)],
+            env=self.env, stdin=slave, stdout=slave, stderr=slave)
+        os.close(slave)
+        output = bytearray()
+        try:
+            os.write(master, ('\n'.join(answers) + '\n').encode())
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                if select.select([master], [], [], 0.2)[0]:
+                    try:
+                        data = os.read(master, 65536)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    output.extend(data)
+                elif process.poll() is not None:
+                    break
+            process.wait(timeout=max(0.1, deadline - time.monotonic()))
+            text = output.decode(errors='replace')
+            self.assertEqual(process.returncode, 0, text)
+            return text
+        finally:
+            os.close(master)
+            if process.poll() is None:
+                process.kill()
+                process.wait()
 
     def helper(self, *args, success=True, extra_env=None):
         result = subprocess.run(['bash', '-c', 'source "$1"; shift; helper "$@"',
@@ -253,6 +287,207 @@ class ScriptTests(unittest.TestCase):
         self.command('update', '--version', '1.0.0')
         self.assert_old_restored()
         self.assertFalse(any(e[0] == 'stop' for e in self.state()['events'][before:]))
+
+    def test_install_mounts_parent_and_creates_default_library_child(self):
+        downloads = self.root / 'download with spaces'
+        sibling = downloads / '其他文件夹'
+        sibling.mkdir(parents=True)
+        existing = sibling / 'existing.cbz'
+        existing.write_text('untouched book')
+        self.command('install', '--yes', '--version', '1.0.0', '--data-dir', str(downloads))
+        self.assertEqual(self.config()['data_dir'], str(downloads))
+        self.assertEqual(self.config()['library_subdir'], '漫画')
+        self.assertTrue((downloads / '漫画').is_dir())
+        self.assertEqual(existing.read_text(), 'untouched book')
+        data_mounts = [mount for mount in self.main_container()['mounts'] if 'target=/data' in mount]
+        self.assertEqual(data_mounts, [f'type=bind,source={downloads},target=/data,readonly'])
+
+    def test_install_can_use_parent_as_library_without_extra_child(self):
+        downloads = self.root / 'download'
+        self.command('install', '--yes', '--version', '1.0.0',
+                     '--data-dir', str(downloads), '--library-subdir', '.')
+        self.assertIn(self.config()['library_subdir'], ('', '.'))
+        self.assertFalse((downloads / '漫画').exists())
+
+    def test_configure_recreates_with_options_and_preserves_library_and_credentials(self):
+        self.prep_update()
+        original = self.config()
+        credentials = (self.install / 'credentials.json').read_bytes()
+        downloads = self.root / 'new download'
+        port = self.helper('port', 'random').stdout.strip()
+        uid = str(os.getuid() or 1001)
+        gid = str(os.getgid() or 1002)
+        self.command('configure', '--yes', '--data-dir', str(downloads),
+                     '--library-subdir', '漫画/收藏', '--port', port, '--bind', '127.0.0.1',
+                     '--uid', uid, '--gid', gid, '--timezone', 'UTC', '--heap', '2g',
+                     '--data-write', 'yes')
+        updated = self.config()
+        expected = dict(data_dir=str(downloads), library_subdir='漫画/收藏', port=port,
+                        bind='127.0.0.1', uid=uid, gid=gid, timezone='UTC', heap='2g', data_write='true')
+        for key, value in expected.items():
+            self.assertEqual(updated[key], value, key)
+        self.assertEqual(updated['container'], original['container'])
+        self.assertTrue((downloads / '漫画' / '收藏').is_dir())
+        container = self.main_container()
+        self.assertEqual(container['user'], f'{uid}:{gid}')
+        self.assertEqual(container['bind'], '127.0.0.1')
+        self.assertEqual(container['port'], int(port))
+        self.assertIn('TZ=UTC', container['env'])
+        self.assertIn('JAVA_TOOL_OPTIONS=-Xmx2g', container['env'])
+        self.assertIn(f'type=bind,source={downloads},target=/data', container['mounts'])
+        self.assertEqual((self.install / 'credentials.json').read_bytes(), credentials)
+        self.assertEqual(len(self.state()['containers']), 1)
+        self.assert_old_restored()
+        archives = list((self.install / 'backups').glob('*.tar.gz'))
+        self.assertEqual(len(archives), 1)
+        with tarfile.open(archives[0]) as archive:
+            self.assertEqual(json.load(archive.extractfile('install.json')), original)
+
+    def test_configure_defaults_keep_current_without_stopping_or_backup(self):
+        self.prep_update()
+        original = self.config()
+        before = len(self.state()['events'])
+        self.command('configure', '--yes', '--port', original['port'])
+        self.assertEqual(self.config(), original)
+        self.assertFalse(any(e[0] in ('stop', 'rename', 'create')
+                             for e in self.state()['events'][before:]))
+        self.assertFalse(list((self.install / 'backups').glob('*.tar.gz')))
+
+    def test_configure_permissions_failure_preserves_settings_without_downtime(self):
+        self.prep_update()
+        original = self.config()
+        before = len(self.state()['events'])
+        self.change_state(failure='permissions')
+        self.command('configure', '--yes', '--data-dir', str(self.root / 'other'), success=False)
+        self.assertEqual(self.config(), original)
+        self.assert_old_restored()
+        self.assertFalse(any(e[0] in ('stop', 'rename', 'rm')
+                             for e in self.state()['events'][before:]))
+
+    def test_invalid_configuration_and_occupied_port_do_not_stop_service(self):
+        self.prep_update()
+        original = self.config()
+        options = [('--data-dir', '/'), ('--data-dir', str(self.install / 'config')),
+                   ('--library-subdir', '../outside'), ('--library-subdir', '/absolute'),
+                   ('--heap', '1g -Dmalicious=true'), ('--bind', 'not-an-ip'),
+                   ('--uid', '0'), ('--gid', '-1'), ('--data-write', 'maybe')]
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen()
+            options.append(('--port', str(listener.getsockname()[1])))
+            for option, value in options:
+                with self.subTest(option=option, value=value):
+                    before = len(self.state()['events'])
+                    self.command('configure', '--yes', option, value, success=False)
+                    self.assertEqual(self.config(), original)
+                    self.assertFalse(any(e[0] in ('stop', 'rename', 'rm')
+                                         for e in self.state()['events'][before:]))
+        self.assert_old_restored()
+
+    def test_configure_failures_restore_exact_state_and_original_mounts(self):
+        self.prep_update()
+        original = self.config()
+        mounts = self.main_container()['mounts']
+        credentials = (self.install / 'credentials.json').read_bytes()
+        for failure in ('create-configure', 'start-configure', 'configure-health'):
+            with self.subTest(failure=failure):
+                self.change_state(failure=failure)
+                self.command('configure', '--yes', '--heap', '2g',
+                             '--data-dir', str(self.root / 'new download'), success=False)
+                self.assertEqual(self.config(), original)
+                self.assertEqual(self.main_container()['mounts'], mounts)
+                self.assertEqual((self.install / 'credentials.json').read_bytes(), credentials)
+                self.assert_old_restored()
+
+    def test_library_child_cannot_escape_mounted_parent_through_symlink(self):
+        self.prep_update()
+        original = self.config()
+        downloads = self.root / 'download'
+        outside = self.root / 'outside'
+        downloads.mkdir()
+        outside.mkdir()
+        (downloads / 'shortcut').symlink_to(outside, target_is_directory=True)
+        before = len(self.state()['events'])
+        self.command('configure', '--yes', '--data-dir', str(downloads),
+                     '--library-subdir', 'shortcut', success=False)
+        self.assertEqual(self.config(), original)
+        self.assertFalse(any(e[0] in ('stop', 'rename', 'rm')
+                             for e in self.state()['events'][before:]))
+        self.assert_old_restored()
+
+    def test_stopped_service_stays_stopped_after_configuration(self):
+        self.prep_update()
+        self.command('stop')
+        self.command('configure', '--yes', '--heap', '2g')
+        self.assertEqual(self.config()['heap'], '2g')
+        self.assert_old_restored(running=False)
+
+    def test_stopped_service_stays_stopped_after_failed_configuration(self):
+        self.prep_update()
+        original = self.config()
+        self.command('stop')
+        self.change_state(failure='configure-health')
+        self.command('configure', '--yes', '--heap', '2g', success=False)
+        self.assertEqual(self.config(), original)
+        self.assert_old_restored(running=False)
+
+    def test_update_can_apply_configuration_even_when_image_is_unchanged(self):
+        self.prep_update()
+        self.command('update', '--yes', '--version', '1.0.0', '--configure', '--heap', '2g')
+        self.assertEqual(self.config()['heap'], '2g')
+        self.assertIn('JAVA_TOOL_OPTIONS=-Xmx2g', self.main_container()['env'])
+        self.assert_old_restored()
+        self.assertEqual(len(list((self.install / 'backups').glob('*.tar.gz'))), 1)
+
+    def test_update_runtime_option_implies_configuration_and_replaces_image(self):
+        self.prep_update()
+        downloads = self.root / 'new download'
+        credentials = (self.install / 'credentials.json').read_bytes()
+        self.command('update', '--yes', '--version', '2.0.0', '--data-dir', str(downloads),
+                     '--data-write', 'true')
+        self.assertEqual(self.config()['data_dir'], str(downloads))
+        self.assertEqual(self.config()['data_write'], 'true')
+        self.assertEqual(self.config()['version'], '2.0.0')
+        self.assertEqual(self.main_container()['image'], 'sha256:new')
+        self.assertIn(f'type=bind,source={downloads},target=/data', self.main_container()['mounts'])
+        self.assertEqual((self.install / 'credentials.json').read_bytes(), credentials)
+        self.assertTrue(self.main_container()['running'])
+
+    def test_interactive_update_can_choose_configuration_wizard(self):
+        self.prep_update()
+        downloads = self.root / 'interactive download'
+        output = self.terminal_command(
+            'update', '--version', '1.0.0',
+            answers=['y', '', '127.0.0.1', str(downloads), '漫画', 'no', '', '', 'UTC', '2g'])
+        self.assertIn('更新前是否同时修改', output)
+        self.assertIn('宿主机共享父目录', output)
+        self.assertEqual(self.config()['data_dir'], str(downloads))
+        self.assertEqual(self.config()['bind'], '127.0.0.1')
+        self.assertEqual(self.config()['timezone'], 'UTC')
+        self.assertEqual(self.config()['heap'], '2g')
+        self.assert_old_restored()
+
+    def test_combined_update_failure_restores_original_settings_and_database(self):
+        self.prep_update()
+        original = self.config()
+        mounts = self.main_container()['mounts']
+        self.change_state(failure='health')
+        self.command('update', '--yes', '--version', '2.0.0',
+                     '--data-dir', str(self.root / 'other'), '--heap', '2g', success=False)
+        self.assertEqual(self.config(), original)
+        self.assertEqual(self.main_container()['mounts'], mounts)
+        self.assert_old_restored()
+
+    def test_legacy_install_without_library_subdir_can_be_configured(self):
+        self.prep_update()
+        original = self.config()
+        original.pop('library_subdir', None)
+        (self.install / 'install.json').write_text(json.dumps(original))
+        self.command('configure', '--yes', '--heap', '2g')
+        self.assertIn(self.config()['library_subdir'], ('', '.'))
+        self.assertEqual(self.config()['data_dir'], original['data_dir'])
+        self.assertEqual(self.config()['heap'], '2g')
+        self.assert_old_restored()
 
     def test_directory_lock_prevents_concurrent_management(self):
         self.install_service()

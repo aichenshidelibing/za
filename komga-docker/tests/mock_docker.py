@@ -23,6 +23,9 @@ def container(name):
         fail('no such container: ' + name)
     return state['containers'][name]
 
+def replacing_container():
+    return any('-rollback-' in name for name in state['containers'])
+
 if args[0] == 'info':
     print('{}')
 elif args[:2] == ['context', 'show']:
@@ -49,7 +52,7 @@ elif args[0] == 'inspect':
         else:
             print('mock container ' + args[-1])
     else:
-        print(json.dumps([{'NetworkSettings': {'Ports': {'25600/tcp':
+        print(json.dumps([{'Id': name, 'Name': '/' + name, 'NetworkSettings': {'Ports': {'25600/tcp':
             [{'HostPort': str(container(name)['port'])}]}}} for name in args[1:]]))
 elif args[0] == 'pull':
     if state.get('failure') == 'pull':
@@ -66,17 +69,22 @@ elif args[0] == 'create':
     owner = next(s.split('=', 1)[1] for s in labels if s.startswith('io.komga.installer.path='))
     binding = args[args.index('--publish')+1]
     mounts = [args[i+1] for i, value in enumerate(args) if value == '--mount']
+    env = [args[i+1] for i, value in enumerate(args) if value == '--env']
     config = next(s.split('source=', 1)[1].split(',')[0] for s in mounts if 'target=/config' in s)
     state['containers'][name] = {'owner': owner, 'image': args[-1], 'running': False,
                                  'port': int(binding.split(':')[1]), 'bind': binding.split(':')[0],
-                                 'config': config}
-    if state.get('failure') == 'create-new' and args[-1] == 'sha256:new':
+                                 'config': config, 'mounts': mounts, 'env': env,
+                                 'user': args[args.index('--user')+1]}
+    if ((state.get('failure') == 'create-new' and args[-1] == 'sha256:new') or
+            (state.get('failure') == 'create-configure' and replacing_container())):
         del state['containers'][name]
         fail('mock create failure')
     print(name)
 elif args[0] in ('start', 'stop', 'restart'):
     c = container(args[-1])
-    if args[0] == 'start' and state.get('failure') == 'start-new' and c['image'] == 'sha256:new':
+    if args[0] == 'start' and (
+            (state.get('failure') == 'start-new' and c['image'] == 'sha256:new') or
+            (state.get('failure') == 'start-configure' and replacing_container())):
         fail('mock start failure')
     c['running'] = args[0] != 'stop'
     print(args[-1])
