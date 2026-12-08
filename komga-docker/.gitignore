@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+
+# 本机安装状态、凭据及持久化数据不提交到仓库
+/install.json
+/credentials.json
+/.komga.lock
+/config/
+/data/
+/backups/
