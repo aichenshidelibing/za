@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+KOMGA_SCRIPT_ROLE=update
 # Linux / Bash 4+。不依赖 Docker Compose。
 set -Eeuo pipefail
 umask 077
@@ -41,34 +42,29 @@ ask() {
   printf -v "$variable" '%s' "${answer:-$default}"
 }
 usage() {
-  cat <<'EOF'
-用法：bash komga.sh [命令] [选项]
-命令：install 安装；update 更新；configure 修改配置；start 启动/恢复首次安装；stop 停止；
-      restart 重启；status 状态；logs 日志；backup 备份；info 查看登录信息；
-      menu 交互菜单（默认）。
-选项：--dir 路径       安装目录（默认 /opt/komga）
-      --port 端口      安装/修改/更新时指定端口，random 表示随机
-      --data-dir 路径  宿主机共享父目录，全部子目录映射到 /data 下
-      --library-subdir 相对路径  默认漫画子目录，首次默认 漫画；. 表示父目录本身
-      --bind IPv4     监听地址，例如 0.0.0.0 或 127.0.0.1
-      --uid UID       容器用户 ID（非零）
-      --gid GID       容器组 ID（非零）
-      --timezone 时区 时区，例如 Asia/Shanghai
-      --heap 内存     Java 最大堆，例如 1g、2048m
-      --data-write yes/no  是否允许写入共享目录，默认 no
-      --configure     更新时同时进入配置向导
-      --email 邮箱     首次安装指定管理员邮箱，random 表示随机
-      --version x.y.z  安装/更新到指定正式版本；默认最新正式版
-      --yes            安装采用默认值及随机凭据；配置/更新保留未指定选项
-      -h, --help       查看帮助
-示例：sudo bash komga.sh install
-      sudo bash /opt/komga/komga.sh update
-      sudo bash /opt/komga/komga.sh configure
-      sudo bash /opt/komga/komga.sh update --configure
-      sudo bash komga.sh install --data-dir /download
-      bash komga.sh install --dir "$HOME/komga" --yes
-密码在安装时隐蔽输入；不接受命令行明文密码。
+  if [[ "$KOMGA_SCRIPT_ROLE" == install ]]; then
+    cat <<'EOF'
+Komga 安装脚本
+运行：sudo bash install.sh
+自定义安装位置：sudo bash install.sh --dir /opt/komga
+指定下载父目录：sudo bash install.sh --data-dir /volume1/download
+无人值守安装：sudo bash install.sh --yes
+安装完成后，运行安装目录中的 update.sh 更新或修改设置。
 EOF
+    return
+  elif [[ "$KOMGA_SCRIPT_ROLE" == update ]]; then
+    cat <<'EOF'
+Komga 更新和管理脚本
+运行：sudo bash update.sh
+自定义安装位置：sudo bash update.sh --dir /opt/komga
+直接更新，保留现有设置：sudo bash update.sh --yes
+直接修改设置：sudo bash update.sh --settings
+更新并修改设置：sudo bash update.sh --configure
+不需要填写子命令。更新会保留账号、数据库和漫画文件。
+EOF
+    return
+  fi
+  printf '%s\n' '这是内部维护文件，请运行 install.sh 或 update.sh。'
 }
 
 # 状态使用 JSON，不将配置作为 Shell 代码执行。Python 只依赖标准库。
@@ -122,7 +118,7 @@ try:
     elif mode == 'install-dir':
         # 不对用户主目录或已有无关文件的目录执行 chmod。
         if os.path.isdir(args[0]):
-            allowed = {'komga.sh', '.komga.lock', 'data', 'backups', 'config',
+            allowed = {'komga.sh', 'install.sh', 'update.sh', '.komga.lock', 'data', 'backups', 'config',
                        'install.json', 'credentials.json'}
             if set(os.listdir(args[0])) - allowed:
                 raise ValueError('安装目录包含其他文件，请选择独立的空目录，例如 /opt/komga')
@@ -154,6 +150,28 @@ try:
                 raise ValueError('共享路径或默认子目录不是文件夹')
         create(root)
         create(os.path.join(root, sub))
+    elif mode == 'scripts':
+        import tempfile
+        with open(args[0], encoding='utf-8') as f:
+            source = f.read()
+        lines = source.splitlines(keepends=True)
+        markers = [i for i, line in enumerate(lines) if line.startswith('KOMGA_SCRIPT_ROLE=')]
+        if len(markers) != 1 or not source.startswith('#!/usr/bin/env bash\n'):
+            raise ValueError('管理脚本入口标记不正确，停止替换本机脚本')
+        for role in ('install', 'update'):
+            generated = list(lines)
+            generated[markers[0]] = 'KOMGA_SCRIPT_ROLE=' + role + '\n'
+            fd, temporary = tempfile.mkstemp(prefix='.' + role + '-', dir=args[1])
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    f.write(''.join(generated))
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.chmod(temporary, 0o700)
+                os.replace(temporary, os.path.join(args[1], role + '.sh'))
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
     elif mode == 'ip':
         if ipaddress.ip_address(args[0]).version != 4:
             raise ValueError('请填写 IPv4 地址，例如 0.0.0.0 或 127.0.0.1')
@@ -344,7 +362,7 @@ owned() {
 assert_owned() { owned "$1" || die "容器 $1 不是本安装目录创建的，已停止操作。"; }
 running() { [[ "$(docker inspect -f '{{.State.Running}}' "$1")" == true ]]; }
 load_config() {
-  [[ -f "$CONFIG" ]] || die "未找到安装配置：$CONFIG，请先运行 install。"
+  [[ -f "$CONFIG" ]] || die "未找到安装配置：$CONFIG，请先运行 install.sh。"
   local values
   values=$(helper load "$CONFIG") || die '读取安装配置失败。'
   mapfile -t values <<< "$values"
@@ -373,7 +391,7 @@ runtime_settings() {
   if [[ "$ACTION" == install || "$PORT" != "$previous_port" ]]; then PORT=$(helper port "$PORT"); fi
   setting BIND '监听 IPv4（0.0.0.0 所有网卡，127.0.0.1 仅本机）' "${BIND:-0.0.0.0}" "$BIND_ARG"
   helper ip "$BIND"
-  setting DATA_DIR '宿主机共享父目录（如 /download，所有子目录均挂载）' "${DATA_DIR:-$INSTALL_DIR/data}" "$DATA_DIR_ARG"
+  setting DATA_DIR '下载文件夹在主机上的完整路径（如 /volume1/download）' "${DATA_DIR:-$INSTALL_DIR/data}" "$DATA_DIR_ARG"
   DATA_DIR=$(helper path "$DATA_DIR")
   case "$DATA_DIR/" in "$INSTALL_DIR/"|"$INSTALL_DIR/config/"*|"$INSTALL_DIR/backups/"*) die '共享目录不能覆盖安装目录、配置或备份目录。';; esac
   case "$INSTALL_DIR/" in "$DATA_DIR/"*) die '安装目录不能位于共享目录内部。';; esac
@@ -456,8 +474,9 @@ wait_ready() {
   return 1
 }
 diagnostics() {
-  printf '查看日志：bash %q logs --dir %q\n' "$INSTALL_DIR/komga.sh" "$INSTALL_DIR" >&2
+  printf '查看日志：运行 bash %q，选择“查看日志”。\n' "$INSTALL_DIR/update.sh" >&2
 }
+save_management_scripts() { helper scripts "$SELF_PATH" "$INSTALL_DIR"; }
 
 # 更新与配置变更共用事务；配置备份在停机后制作。
 rollback() {
@@ -526,10 +545,10 @@ bootstrap() {
   create_container "$NAME-setup" "$IMAGE_ID" 127.0.0.1 "$setup_port" setup
   docker start "$NAME-setup" >/dev/null
   if ! wait_ready "$NAME-setup" "$setup_port"; then
-    rollback; diagnostics; die '首次启动失败。处理日志中的原因后运行 start 重试。'
+    rollback; diagnostics; die '首次启动失败。处理日志中的原因后运行 update.sh，选择“启动/重试初始化”。'
   fi
   if ! KOMGA_PROBE_HOST=127.0.0.1 helper claim "$INSTALL_DIR/credentials.json" "$setup_port"; then
-    rollback; die '管理员初始化/登录验证失败。保留配置及凭据文件，排查后运行 start 重试。'
+    rollback; die '管理员初始化/登录验证失败。保留配置及凭据文件，排查后运行 update.sh，选择“启动/重试初始化”。'
   fi
   docker stop -t 60 "$NAME-setup" >/dev/null
   docker rm "$NAME-setup" >/dev/null
@@ -538,7 +557,7 @@ bootstrap() {
   TX_KIND=
 }
 install_service() {
-  [[ ! -e "$CONFIG" ]] || die '该目录已有安装配置，请使用 start/update；首次安装失败也可用 start 重试。'
+  [[ ! -e "$CONFIG" ]] || die '该目录已经安装过，请运行 update.sh；首次安装失败时选择“启动/重试初始化”。'
   [[ ! -e "$INSTALL_DIR/config" ]] || die 'config 目录已存在但无安装状态，停止以保护旧数据库；请换安装目录。'
   local generated email password password_again name_default
   VERSION=$(resolve_version)
@@ -586,10 +605,7 @@ install_service() {
     rmdir -- "$INSTALL_DIR/config" || true
     die '容器 UID/GID 无法写入配置或访问共享父目录及默认子目录。请调整 UID/GID、目录权限或 SELinux 挂载策略后重试。'
   fi
-  if [[ "$SELF_PATH" != "$INSTALL_DIR/komga.sh" ]]; then
-    cp -- "$SELF_PATH" "$INSTALL_DIR/komga.sh"
-    chmod 700 "$INSTALL_DIR/komga.sh"
-  fi
+  save_management_scripts
   KOMGA_SETUP_EMAIL="$email" KOMGA_SETUP_PASSWORD="$password" helper credentials "$INSTALL_DIR/credentials.json"
   unset password password_again generated
   helper save "$CONFIG" "$NAME" "$PORT" "$BIND" "$DATA_DIR" "$RUN_UID" "$RUN_GID" \
@@ -616,14 +632,14 @@ start_service() {
 }
 update_service() {
   load_config
-  [[ "$INITIALIZED" == true ]] || die '请先运行 start 完成首次初始化。'
-  container_exists "$NAME" || die '容器不存在，请先运行 start。'
+  [[ "$INITIALIZED" == true ]] || die '请先运行 update.sh，选择“启动/重试初始化”。'
+  container_exists "$NAME" || die '容器不存在，请运行 update.sh，选择“启动/重试初始化”。'
   assert_owned "$NAME"
   local new_version=$VERSION new_image=$IMAGE_ID old_id old_settings old_uid=$RUN_UID old_gid=$RUN_GID
   old_settings=$(settings_key)
   if [[ "$ACTION" == configure ]]; then
     CONFIGURE_WIZARD=1
-  elif (( CONFIGURE_WIZARD == 0 && RUNTIME_ARGS == 0 && YES == 0 )) && [[ -t 0 ]]; then
+  elif [[ "$KOMGA_SCRIPT_ROLE" == core ]] && (( CONFIGURE_WIZARD == 0 && RUNTIME_ARGS == 0 && YES == 0 )) && [[ -t 0 ]]; then
     if confirm '更新前是否同时修改共享目录、端口等配置？'; then CONFIGURE_WIZARD=1; fi
   fi
   if [[ "$ACTION" == configure || "$CONFIGURE_WIZARD" == 1 || "$RUNTIME_ARGS" == 1 ]]; then runtime_settings; fi
@@ -696,32 +712,11 @@ show_info() {
   show_settings
   helper info "$INSTALL_DIR/credentials.json"
   printf '凭据文件：%s/credentials.json（权限 600）\n' "$INSTALL_DIR"
-  printf '一键更新：bash %q update --dir %q\n' "$INSTALL_DIR/komga.sh" "$INSTALL_DIR"
-  printf '修改配置：bash %q configure --dir %q\n' "$INSTALL_DIR/komga.sh" "$INSTALL_DIR"
+  printf '更新或修改设置：sudo bash %q\n' "$INSTALL_DIR/update.sh"
   say '外网访问需配置路由/安全组，并建议使用 HTTPS 反向代理。'
 }
-menu() {
-  local choice
-  cat <<'EOF'
+menu() { update_menu; ACTION=$ENTRY_ACTION; CONFIGURE_WIZARD=$ENTRY_CONFIGURE; }
 
-Komga Docker 管理
-1) 安装       2) 一键更新   3) 状态
-4) 启动       5) 停止       6) 重启
-7) 日志       8) 备份       9) 登录信息
-10) 修改配置（目录、端口、权限、内存等）
-11) 更新并修改配置
-0) 退出
-EOF
-  [[ -t 0 ]] || die '菜单需要终端；自动安装请用 install --yes。'
-  read -r -p '请选择：' choice
-  case "$choice" in
-    1) ACTION=install;; 2) ACTION=update;; 3) ACTION=status;;
-    4) ACTION=start;; 5) ACTION=stop;; 6) ACTION=restart;;
-    7) ACTION=logs;; 8) ACTION=backup;; 9) ACTION=info;; 0) exit 0;;
-    10) ACTION=configure;; 11) ACTION=update; CONFIGURE_WIZARD=1;;
-    *) die '无效选项。';;
-  esac
-}
 main() {
   [[ "$(uname -s)" == Linux ]] || die '脚本适用于 Linux Docker 主机。'
   [[ ${BASH_VERSINFO[0]} -ge 4 ]] || die '需要 Bash 4 或更新版本。'
@@ -775,6 +770,7 @@ main() {
   trap 'on_error $?' ERR
   trap 'on_error 130' INT
   trap 'on_error 143' TERM
+  if [[ "$KOMGA_SCRIPT_ROLE" == update ]]; then save_management_scripts; fi
   if [[ "$ACTION" == info ]]; then show_info; return; fi
   ensure_docker
   case "$ACTION" in
@@ -784,7 +780,7 @@ main() {
       if container_exists "$NAME"; then
         assert_owned "$NAME"
         docker inspect -f '容器：{{.Name}}  状态：{{.State.Status}}  镜像：{{.Config.Image}}' "$NAME"
-      else say '容器不存在，可执行 start 重建。'; fi;;
+      else say '容器不存在，请运行 update.sh，选择“启动/重试初始化”。'; fi;;
     logs)
       load_config
       if ! container_exists "$NAME" && container_exists "$NAME-setup"; then NAME="$NAME-setup"; fi
@@ -797,4 +793,86 @@ main() {
       if [[ "$ACTION" == stop ]]; then docker stop -t 60 "$NAME"; else docker restart -t 60 "$NAME"; fi;;
   esac
 }
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
+update_menu() {
+  local choice
+  cat <<'EOF'
+
+Komga 更新和设置
+1）更新 Komga
+2）修改设置（下载文件夹、端口等）
+3）更新 Komga 并修改设置
+4）查看状态
+5）启动/重试初始化
+6）停止 Komga
+7）重启 Komga
+8）查看日志
+9）备份数据库和配置
+10）查看登录信息
+0）退出
+EOF
+  [[ -t 0 ]] || die '请在终端中运行 update.sh；无需交互的更新请加 --yes。'
+  read -r -p '请选择：' choice
+  case "$choice" in
+    1) ENTRY_ACTION=update;;
+    2) ENTRY_ACTION=configure;;
+    3) ENTRY_ACTION=update; ENTRY_CONFIGURE=1;;
+    4) ENTRY_ACTION=status;;
+    5) ENTRY_ACTION=start;;
+    6) ENTRY_ACTION=stop;;
+    7) ENTRY_ACTION=restart;;
+    8) ENTRY_ACTION=logs;;
+    9) ENTRY_ACTION=backup;;
+    10) ENTRY_ACTION=info;;
+    0) exit 0;;
+    *) die '请选择菜单中的数字。';;
+  esac
+}
+
+# 两份发布脚本各有固定入口；下载单个文件即可使用。
+entry_main() {
+  [[ "$KOMGA_SCRIPT_ROLE" == install || "$KOMGA_SCRIPT_ROLE" == update ]] || die '这是内部维护文件，请运行 install.sh 或 update.sh。'
+  local chosen_dir=/opt/komga script_dir dir_given=0 assume_yes=0 direct=0 settings=0
+  local -a forwarded=()
+  ENTRY_CONFIGURE=0
+  ENTRY_ACTION=$KOMGA_SCRIPT_ROLE
+  script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+  [[ ! -f "$script_dir/install.json" ]] || chosen_dir=$script_dir
+  while (($#)); do
+    case "$1" in
+      -h|--help) usage; return;;
+      --dir)
+        (($# >= 2)) || die '--dir 后需要填写安装目录。'
+        [[ -n "$2" && "$2" != --* ]] || die '--dir 后需要填写安装目录。'
+        chosen_dir=$2; dir_given=1; shift 2;;
+      --yes) assume_yes=1; direct=1; forwarded+=("$1"); shift;;
+      --settings)
+        [[ "$KOMGA_SCRIPT_ROLE" == update ]] || die '--settings 请用于 update.sh。'
+        settings=1; direct=1; shift;;
+      --configure)
+        [[ "$KOMGA_SCRIPT_ROLE" == update ]] || die '--configure 请用于 update.sh。'
+        ENTRY_CONFIGURE=1; direct=1; shift;;
+      --port|--email|--version|--data-dir|--library-subdir|--bind|--uid|--gid|--timezone|--heap|--data-write)
+        (($# >= 2)) || die "$1 缺少参数。"
+        [[ -n "$2" && "$2" != --* ]] || die "$1 缺少有效参数。"
+        forwarded+=("$1" "$2"); direct=1; shift 2;;
+      *) die "不支持的参数：$1。直接运行 $KOMGA_SCRIPT_ROLE.sh 即可，查看帮助请加 --help。";;
+    esac
+  done
+  (( settings == 0 || ENTRY_CONFIGURE == 0 )) || die '--settings 和 --configure 请选择其中一个。'
+  YES=$assume_yes
+  if (( dir_given == 0 && assume_yes == 0 )) && [[ -t 0 ]]; then
+    if [[ "$KOMGA_SCRIPT_ROLE" == install ]]; then
+      ask chosen_dir 'Komga 管理文件安装到哪个目录' "$chosen_dir"
+    else
+      ask chosen_dir '原来的 Komga 安装目录（里面有 install.json）' "$chosen_dir"
+    fi
+  fi
+  if [[ "$KOMGA_SCRIPT_ROLE" == update ]]; then
+    [[ -f "$chosen_dir/install.json" ]] || die "这里没有找到原安装：$chosen_dir。请用 --dir 指定包含 install.json 的目录。"
+    if (( settings )); then ENTRY_ACTION=configure
+    elif (( direct == 0 )); then update_menu; fi
+  fi
+  (( ENTRY_CONFIGURE == 0 )) || forwarded+=(--configure)
+  main "$ENTRY_ACTION" --dir "$chosen_dir" "${forwarded[@]}"
+}
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then entry_main "$@"; fi

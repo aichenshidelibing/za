@@ -21,7 +21,8 @@ import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
-SCRIPT = HERE.parent / 'komga.sh'
+PROJECT = HERE.parent
+SCRIPT = PROJECT / 'lib' / 'komga-core.sh'
 
 
 class ScriptTests(unittest.TestCase):
@@ -52,20 +53,26 @@ class ScriptTests(unittest.TestCase):
         state.update(changes)
         self.state_path.write_text(json.dumps(state))
 
-    def command(self, *args, success=True):
-        result = subprocess.run(['bash', str(HERE / 'runner.sh'), *args, '--dir', str(self.install)],
-                                env=self.env, capture_output=True, text=True, timeout=60)
+    def command(self, *args, success=True, script=None, entry=None, include_dir=True):
+        options = [*args, '--dir', str(self.install)] if include_dir else list(args)
+        env = dict(self.env, KOMGA_TEST_SCRIPT=str(script or SCRIPT),
+                   KOMGA_TEST_ENTRY=entry or 'main')
+        result = subprocess.run(['bash', str(HERE / 'runner.sh'), *options],
+                                env=env, capture_output=True, text=True, timeout=60)
         if success:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         else:
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
-    def terminal_command(self, *args, answers):
+    def terminal_command(self, *args, answers, script=None, entry=None, include_dir=True):
+        options = [*args, '--dir', str(self.install)] if include_dir else list(args)
+        env = dict(self.env, KOMGA_TEST_SCRIPT=str(script or SCRIPT),
+                   KOMGA_TEST_ENTRY=entry or 'main')
         master, slave = pty.openpty()
         process = subprocess.Popen(
-            ['bash', str(HERE / 'runner.sh'), *args, '--dir', str(self.install)],
-            env=self.env, stdin=slave, stdout=slave, stderr=slave)
+            ['bash', str(HERE / 'runner.sh'), *options],
+            env=env, stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
         output = bytearray()
         try:
@@ -460,7 +467,7 @@ class ScriptTests(unittest.TestCase):
             'update', '--version', '1.0.0',
             answers=['y', '', '127.0.0.1', str(downloads), '漫画', 'no', '', '', 'UTC', '2g'])
         self.assertIn('更新前是否同时修改', output)
-        self.assertIn('宿主机共享父目录', output)
+        self.assertIn('下载文件夹在主机上的完整路径', output)
         self.assertEqual(self.config()['data_dir'], str(downloads))
         self.assertEqual(self.config()['bind'], '127.0.0.1')
         self.assertEqual(self.config()['timezone'], 'UTC')
@@ -488,6 +495,105 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(self.config()['data_dir'], original['data_dir'])
         self.assertEqual(self.config()['heap'], '2g')
         self.assert_old_restored()
+
+    def standalone(self, role):
+        directory = self.root / f'downloaded {role}'
+        directory.mkdir()
+        target = directory / f'{role}.sh'
+        shutil.copy(PROJECT / f'{role}.sh', target)
+        return target
+
+    def test_generated_public_scripts_match_core_and_have_independent_help(self):
+        result = subprocess.run(['python3', str(PROJECT / 'build.py'), '--check'],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for role in ('install', 'update'):
+            with self.subTest(role=role):
+                script = self.standalone(role)
+                result = subprocess.run(['bash', str(script), '--help'], env=self.env,
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f'{role}.sh', result.stdout)
+                self.assertIn(f'KOMGA_SCRIPT_ROLE={role}', script.read_text())
+                self.assertFalse((script.parent / 'lib').exists())
+
+    def test_standalone_installer_saves_two_scripts_and_installed_updater_runs(self):
+        installer = self.standalone('install')
+        self.command('--yes', '--version', '1.0.0', script=installer, entry='entry_main')
+        self.assertTrue(self.config()['initialized'])
+        self.assertTrue(self.main_container()['running'])
+        installed = self.install / 'update.sh'
+        for role in ('install', 'update'):
+            path = self.install / f'{role}.sh'
+            self.assertTrue(path.is_file())
+            self.assertIn(f'KOMGA_SCRIPT_ROLE={role}', path.read_text())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+        self.assertFalse((self.install / 'lib').exists())
+        self.command('--yes', '--version', '2.0.0', script=installed, entry='entry_main', include_dir=False)
+        self.assertEqual(self.config()['version'], '2.0.0')
+        self.assertEqual(self.main_container()['image'], 'sha256:new')
+
+    def test_downloaded_updater_manages_legacy_install_and_saves_itself(self):
+        self.prep_update()
+        legacy = self.config()
+        legacy.pop('library_subdir', None)
+        (self.install / 'install.json').write_text(json.dumps(legacy))
+        updater = self.standalone('update')
+        installed = self.install / 'update.sh'
+        installed.unlink()
+        credentials = (self.install / 'credentials.json').read_bytes()
+        self.command('--yes', '--version', '2.0.0', script=updater, entry='entry_main')
+        self.assertEqual(self.config()['version'], '2.0.0')
+        self.assertEqual(self.config()['library_subdir'], '.')
+        self.assertEqual(self.config()['data_dir'], legacy['data_dir'])
+        self.assertEqual((self.install / 'credentials.json').read_bytes(), credentials)
+        self.assertEqual(installed.read_bytes(), updater.read_bytes())
+        self.assertTrue(self.main_container()['running'])
+
+    def test_public_updater_settings_option_does_not_pull_new_image(self):
+        self.prep_update()
+        updater = self.standalone('update')
+        before = len(self.state()['events'])
+        self.command('--settings', '--yes', '--heap', '2g', script=updater, entry='entry_main')
+        self.assertEqual(self.config()['heap'], '2g')
+        self.assert_old_restored()
+        self.assertFalse(any(e[0] == 'pull' for e in self.state()['events'][before:]))
+
+    def test_public_updater_menu_can_change_settings_without_subcommand(self):
+        self.prep_update()
+        updater = self.standalone('update')
+        downloads = self.root / 'menu download'
+        before = len(self.state()['events'])
+        output = self.terminal_command(
+            script=updater, entry='entry_main',
+            answers=['2', '', '', str(downloads), '漫画', 'no', '', '', '', '2g'])
+        self.assertIn('1）更新 Komga', output)
+        self.assertIn('2）修改设置', output)
+        self.assertEqual(self.config()['data_dir'], str(downloads))
+        self.assertEqual(self.config()['heap'], '2g')
+        self.assert_old_restored()
+        self.assertFalse(any(e[0] == 'pull' for e in self.state()['events'][before:]))
+
+    def test_downloaded_updater_prompts_for_existing_install_before_menu(self):
+        self.prep_update()
+        updater = self.standalone('update')
+        output = self.terminal_command(
+            script=updater, entry='entry_main', include_dir=False,
+            answers=[str(self.install), '4'])
+        self.assertIn('原来的 Komga 安装目录', output)
+        self.assertIn('共享父目录', output)
+        self.assert_old_restored()
+
+    def test_public_updater_configure_option_updates_image_and_settings(self):
+        self.prep_update()
+        updater = self.standalone('update')
+        self.command('--configure', '--yes', '--version', '2.0.0', '--heap', '2g',
+                     script=updater, entry='entry_main')
+        self.assertEqual(self.config()['version'], '2.0.0')
+        self.assertEqual(self.config()['heap'], '2g')
+        self.assertEqual(self.main_container()['image'], 'sha256:new')
+        self.assertIn('JAVA_TOOL_OPTIONS=-Xmx2g', self.main_container()['env'])
+        self.assertTrue(self.main_container()['running'])
 
     def test_directory_lock_prevents_concurrent_management(self):
         self.install_service()

@@ -9,4 +9,4 @@ helper() {
   esac
 }
 wait_ready() { python3 "$KOMGA_TEST_PROBE" probe "$@"; }
-main "$@"
+"${KOMGA_TEST_ENTRY:-main}" "$@"
