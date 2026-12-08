@@ -2,6 +2,8 @@
 
 支持随机或自选未占用端口、随机或自填管理员邮箱和密码、挂载主机现有文件夹，并提供修改配置、更新前备份、失败恢复和中文管理菜单。
 
+**已经安装过旧版脚本？** 请先按下文“升级已有管理脚本”替换 NAS 上的文件，再运行 `configure`。GitHub 文件更新后，主机上的 `/opt/komga/komga.sh` 不会自动替换；旧版执行 `configure` 会提示“未知参数”。
+
 ## 下载并安装
 
 在 Linux 服务器运行以下命令，下载脚本成功后进入安装向导：
@@ -93,14 +95,27 @@ sudo bash /opt/komga/komga.sh update --data-dir /download --heap 2g --data-write
 
 备份自动保留，不自动删减。备份包含管理员信息，请按私人数据保管；留意磁盘空间。自动恢复适用于脚本捕获的错误和中断信号，强制杀进程、断电、磁盘故障时仍需检查容器及备份。
 
-`update` 更新 Komga 镜像，不会自动更新本管理脚本。已有安装需要先下载新版管理脚本，才能使用新选项：
+## 升级已有管理脚本
+
+`update` 更新 Komga 镜像。已有安装需要先下载新版管理脚本并替换本机文件，才能使用 `configure` 等新选项：
 
 ```bash
-curl -fL --retry 3 https://raw.githubusercontent.com/aichenshidelibing/za/main/komga-docker/komga.sh -o komga.sh.new && bash -n komga.sh.new && sudo install -m 700 komga.sh.new /opt/komga/komga.sh
+curl -fL --retry 3 https://raw.githubusercontent.com/aichenshidelibing/za/main/komga-docker/komga.sh -o komga.sh.new &&
+bash -n komga.sh.new &&
+bash komga.sh.new --help | grep -q 'configure' &&
+sudo cp komga.sh.new /opt/komga/komga.sh.new &&
+sudo chmod 700 /opt/komga/komga.sh.new &&
+sudo mv -f /opt/komga/komga.sh.new /opt/komga/komga.sh &&
 sudo bash /opt/komga/komga.sh configure
 ```
 
 此命令仅替换脚本，保留 `install.json`、`credentials.json`、`config/` 和其他数据。自定义安装目录的用户应相应替换命令中的 `/opt/komga`。
+
+### 提示“未知参数：configure”
+
+这说明当前执行的文件不包含 `configure` 命令，通常是仍在使用旧副本。先执行上方整段升级命令；下载、语法检查和新命令检查都成功后才会替换原脚本。不能只重新执行最后一行。
+
+升级后执行 `sudo bash /opt/komga/komga.sh --help`，帮助中应出现 `configure 修改配置`。如果下载源缓存了旧内容，可将下载 URL 中的 `main` 换成已发布、支持该功能的提交 `c89b3d0` 后重试。
 
 ## 可选用法
 
